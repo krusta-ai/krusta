@@ -29,18 +29,21 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::ScoreFilter;
+use super::{ScoreFilter, ScoreRecord};
 use crate::error::{Error, Result};
-#[cfg(doc)]
-use crate::observe::AggregateResult;
 use crate::observe::{
-    BoundedVec, DEFAULT_AGGREGATE_LIMIT, MAX_AGGREGATE_LIMIT, MAX_AGGREGATE_ROWS, MAX_BUCKET_MS,
-    MAX_DIMENSIONS, MAX_MEASURES, MIN_BUCKET_MS, NumericAgg, closed_tagged_enum,
+    AggregateInput, AggregateResult, BoundedVec, Buckets, DEFAULT_AGGREGATE_LIMIT, GroupValue,
+    MAX_AGGREGATE_LIMIT, MAX_AGGREGATE_RANGE_NANOS, MAX_AGGREGATE_ROWS, MAX_BUCKET_MS,
+    MAX_DIMENSIONS, MAX_MEASURES, MIN_BUCKET_MS, NumericAgg, aggregate_inputs, closed_tagged_enum,
 };
 
 /// The longest `created_at` range a score aggregation covers: 400 days, in milliseconds
 /// (RFC 0013's limit).
-pub const MAX_SCORE_AGGREGATE_RANGE_MS: i64 = 400 * 24 * 3600 * 1000;
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "400 days in milliseconds is far below i64::MAX"
+)]
+pub const MAX_SCORE_AGGREGATE_RANGE_MS: i64 = (MAX_AGGREGATE_RANGE_NANOS / 1_000_000) as i64;
 
 /// A grouping key of a score aggregation. Tagged with `type`; request-only, so an unknown
 /// one is refused.
@@ -315,6 +318,88 @@ impl From<ScoreAggregateQuery> for ScoreAggregateQueryWire {
     }
 }
 
+/// The value of `dimension` for `record`, `None` when the record has none.
+fn dimension_value(dimension: ScoreDimension, record: &ScoreRecord) -> Option<GroupValue> {
+    let text = match dimension {
+        ScoreDimension::Scorer => record.score.scorer.as_str().to_owned(),
+        ScoreDimension::Source => record.source.kind()?.as_str().to_owned(),
+        ScoreDimension::Label => record.score.label.clone()?,
+        ScoreDimension::Author => record.author.as_ref()?.as_str().to_owned(),
+    };
+    Some(GroupValue::String(text))
+}
+
+/// The number `measure` reads from `record`.
+fn measure_input(measure: ScoreMeasure, record: &ScoreRecord) -> f64 {
+    match measure {
+        ScoreMeasure::Count => 1.0,
+        ScoreMeasure::Value { .. } => record.score.value.get(),
+    }
+}
+
+/// Aggregates score records as `ScoreStore::score_stats` defines it: the records that
+/// match `query.filter()`, grouped by `query.group_by()`, the top `query.limit()` groups
+/// by the first measure (highest first, ties by group values, bytewise), split into
+/// buckets of `bucket_ms` on `created_at`. The reference every backend must agree with;
+/// the caller keeps records to its tenant.
+///
+/// ```
+/// use krusta_core::feedback::{
+///     FeedbackRequest, FeedbackValue, ScoreAggregateQuery, ScoreDimension, ScoreFilter,
+///     ScoreMeasure, ScoreRecord, ScoreSource, ScoreTarget, aggregate_scores,
+/// };
+/// use krusta_core::id::{RunId, ScorerName, TenantId};
+/// use krusta_core::observe::{GroupValue, NumericAgg};
+/// use krusta_core::time::Timestamp;
+///
+/// let record = |name: &str, up: bool| -> krusta_core::Result<ScoreRecord> {
+///     let run = RunId::try_from("run_1")?;
+///     let request = FeedbackRequest::new(ScorerName::try_from(name)?, FeedbackValue::Boolean { value: up })
+///         .with_run(run.clone());
+///     let (score, _) = request.score()?;
+///     ScoreRecord::new(TenantId::local(), ScoreTarget::Run { run_id: run }, ScoreSource::Feedback, score, None, Timestamp(1_000))
+/// };
+/// let records = [record("thumbs", true)?, record("thumbs", false)?, record("stars", true)?];
+/// let mut filter = ScoreFilter::default();
+/// filter.from = Some(Timestamp(0));
+/// filter.to = Some(Timestamp(86_400_000));
+/// let query = ScoreAggregateQuery::new(filter, vec![ScoreMeasure::Count, ScoreMeasure::Value { agg: NumericAgg::Avg }])?
+///     .with_group_by(vec![ScoreDimension::Scorer])?;
+///
+/// let result = aggregate_scores(&records, &query);
+/// assert_eq!(result.rows[0].group, vec![Some(GroupValue::String("thumbs".into()))]);
+/// assert_eq!(result.rows[0].values, vec![Some(2.0), Some(0.5)]);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[must_use]
+pub fn aggregate_scores<'a>(
+    records: impl IntoIterator<Item = &'a ScoreRecord>,
+    query: &ScoreAggregateQuery,
+) -> AggregateResult {
+    let inputs = records
+        .into_iter()
+        .filter(|record| query.filter().matches(record))
+        .filter_map(|record| {
+            Some(AggregateInput {
+                group: query
+                    .group_by()
+                    .iter()
+                    .map(|d| dimension_value(*d, record))
+                    .collect(),
+                // Not negative: `filter.from` is at or after the epoch.
+                time: u64::try_from(record.created_at.0).ok()?,
+                values: query
+                    .measures()
+                    .iter()
+                    .map(|m| Some(measure_input(*m, record)))
+                    .collect(),
+            })
+        });
+    let aggs: Vec<NumericAgg> = query.measures().iter().map(ScoreMeasure::agg).collect();
+    let buckets = query.bucket_ms().map(|ms| Buckets { width: ms, ms });
+    aggregate_inputs(inputs, &aggs, query.limit(), buckets)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -408,7 +493,8 @@ mod tests {
             json!({"filter": {"from": 0, "to": 1}, "measures": [{"type": "count"}], "group_by": [{"type": "model"}]}),
             json!({"filter": {"from": 0, "to": 1}, "measures": [{"type": "count"}], "extra": 1}),
             json!({"filter": {"from": 0, "to": 1, "scorer_nme": "x"}, "measures": [{"type": "count"}]}),
-            json!({"filter": {"from": -9e18, "to": 9e18}, "measures": [{"type": "count"}]}),
+            json!({"filter": {"from": -1, "to": 1}, "measures": [{"type": "count"}]}),
+            json!({"filter": {"from": 0, "to": i64::MAX}, "measures": [{"type": "count"}]}),
         ] {
             assert!(
                 serde_json::from_value::<ScoreAggregateQuery>(bad.clone()).is_err(),

@@ -33,7 +33,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-pub use stats::{MAX_SCORE_AGGREGATE_RANGE_MS, ScoreAggregateQuery, ScoreDimension, ScoreMeasure};
+pub use stats::{
+    MAX_SCORE_AGGREGATE_RANGE_MS, ScoreAggregateQuery, ScoreDimension, ScoreMeasure,
+    aggregate_scores,
+};
 
 use crate::error::{Error, Result};
 use crate::id::{
