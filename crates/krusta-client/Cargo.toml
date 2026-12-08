@@ -21,6 +21,8 @@ tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 async-trait.workspace = true
+# A workspace crate: the `equals_expected` scorer the experiment tests register.
+krusta-evals.workspace = true
 krusta-server.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 

@@ -2,7 +2,8 @@
 //!
 //! A thin `reqwest` client over the wire types of [`krusta_core::api`], plus
 //! [`RunStream`]: the events of a run as Server-Sent Events, resumed with `Last-Event-ID`
-//! when the connection drops. The design is RFC 0006.
+//! when the connection drops. The design is RFC 0006. [`ExperimentStream`] follows the
+//! results of an experiment (RFC 0017) the same way.
 //!
 //! ```no_run
 //! use futures_util::StreamExt;
@@ -41,6 +42,7 @@
 //! fails with `backend`.
 
 mod datasets;
+mod experiments;
 mod scores;
 mod sse;
 mod stream;
@@ -62,6 +64,7 @@ use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+pub use experiments::ExperimentStream;
 pub use reqwest;
 pub use stream::RunStream;
 pub use traces::lists_root;
@@ -92,7 +95,8 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// includes field names and newlines). An event stream has no total size limit.
 pub const DEFAULT_MAX_EVENT_BYTES: usize = 1024 * 1024;
 
-/// How a [`RunStream`] reconnects after its connection drops.
+/// How an event stream ([`RunStream`], [`ExperimentStream`]) reconnects after its
+/// connection drops.
 ///
 /// Delays double from `initial_backoff` up to `max_backoff`. The attempt counter resets
 /// after every event received, so `max_retries` bounds consecutive failures only.
@@ -291,7 +295,7 @@ impl Client {
         self
     }
 
-    /// How [`RunStream`]s reconnect. Default: [`ReconnectPolicy::default`].
+    /// How event streams ([`RunStream`], [`ExperimentStream`]) reconnect. Default: [`ReconnectPolicy::default`].
     #[must_use]
     pub fn with_reconnect(mut self, policy: ReconnectPolicy) -> Self {
         self.reconnect = policy;
@@ -357,8 +361,8 @@ impl Client {
     }
 
     /// Replaces the limit for the size of one event of an event stream (default
-    /// [`DEFAULT_MAX_EVENT_BYTES`]). A larger event ends the [`RunStream`] with a
-    /// `backend` error, without reconnecting; the events before it are still yielded.
+    /// [`DEFAULT_MAX_EVENT_BYTES`]). A larger event ends the event stream ([`RunStream`],
+    /// [`ExperimentStream`]) with a `backend` error, without reconnecting; the events before it are still yielded.
     ///
     /// The limit is approximate: it counts the event's data together with its field names
     /// (`data:`) and the newlines between its lines, so the largest data it lets through
@@ -393,8 +397,9 @@ impl Client {
     }
 
     /// A request with no total limit, for event streams (their idle limit is applied by
-    /// [`Client::send_stream`] and [`RunStream`]).
-    fn untimed_request(&self, method: Method, path: &str) -> RequestBuilder {
+    /// [`Client::send_stream`] and the streams themselves, [`RunStream`] and
+    /// [`ExperimentStream`]).
+    pub(crate) fn untimed_request(&self, method: Method, path: &str) -> RequestBuilder {
         let url = format!("{}{path}", self.base.as_str().trim_end_matches('/'));
         let builder = self.http.request(method, url);
         match &self.authorization {
@@ -405,7 +410,7 @@ impl Client {
 
     /// Sends the request of an event stream, waiting for its headers at most the stream
     /// idle limit.
-    async fn send_stream(&self, builder: RequestBuilder) -> Result<Response> {
+    pub(crate) async fn send_stream(&self, builder: RequestBuilder) -> Result<Response> {
         tokio::time::timeout(self.stream_idle_timeout, self.send(builder))
             .await
             .map_err(|elapsed| {
@@ -518,8 +523,14 @@ impl Client {
     }
 
     pub(crate) async fn open_events(&self, run_id: &RunId, after: Option<u64>) -> Result<Response> {
+        self.open_sse(&format!("/v1/runs/{run_id}/events"), after)
+            .await
+    }
+
+    /// Opens the event stream at `path`, after `after` (a `seq`) when given.
+    pub(crate) async fn open_sse(&self, path: &str, after: Option<u64>) -> Result<Response> {
         let mut builder = self
-            .untimed_request(Method::GET, &format!("/v1/runs/{run_id}/events"))
+            .untimed_request(Method::GET, path)
             .header(ACCEPT, "text/event-stream");
         if let Some(seq) = after {
             builder = builder.header("last-event-id", seq.to_string());
