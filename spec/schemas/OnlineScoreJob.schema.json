@@ -1,0 +1,103 @@
+{
+  "$defs": {
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "JobTrace": {
+      "description": "Where in a trace an [`OnlineScoreJob`]'s run is.",
+      "properties": {
+        "root_span_id": {
+          "$ref": "#/$defs/SpanId",
+          "description": "The run's root span in that trace."
+        },
+        "trace_id": {
+          "$ref": "#/$defs/TraceId",
+          "description": "The run's trace."
+        }
+      },
+      "required": [
+        "trace_id",
+        "root_span_id"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "SpanId": {
+      "description": "OpenTelemetry span id: 16 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "TenantId": {
+      "description": "Identifier of a tenant.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/OnlineScoreJob.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The work of grading one finished run, sent through a\n[`Queue`](crate::connector::Queue) when one is configured. It carries ids only: the\nworker reads the run's messages (and spans, when traced) in `tenant_id` and writes the\nscores there. Check it with [`validate`](Self::validate); the worker does before it\nruns a job.\n\nJobs written by a newer release are read back by older workers, so a field added\nlater is optional, and unknown fields are ignored. Its JSON Schema is in\n`spec/schemas/`, for workers in other languages.",
+  "properties": {
+    "agent_id": {
+      "$ref": "#/$defs/AgentId",
+      "description": "The agent that ran."
+    },
+    "run_id": {
+      "$ref": "#/$defs/RunId",
+      "description": "The run."
+    },
+    "scorers": {
+      "description": "The scorers to run, each an `OnlineScorer` of that agent: 1 to\n[`MAX_JOB_SCORERS`], distinct.",
+      "items": {
+        "$ref": "#/$defs/ScorerName"
+      },
+      "type": "array"
+    },
+    "tenant_id": {
+      "$ref": "#/$defs/TenantId",
+      "description": "The run's tenant."
+    },
+    "trace": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/JobTrace"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The run's trace and root span, which the scores point at; absent for a run\nwithout tracing, whose scores point at the run."
+    }
+  },
+  "required": [
+    "tenant_id",
+    "run_id",
+    "agent_id",
+    "scorers"
+  ],
+  "title": "OnlineScoreJob",
+  "type": "object"
+}

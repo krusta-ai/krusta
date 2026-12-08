@@ -1255,7 +1255,7 @@ pub struct OnlineScorer {
 }
 
 /// A predicate over a run's context. Validated when the agent is built.
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum EligibilityFilter {
     Eq { field: FilterField, value: Value },
@@ -1330,7 +1330,7 @@ Rules:
    `OnlineScorer` to no agent is `invalid_input`. Each job is built from a run of the
    trace (`TraceSummary.run_ids` of RFC 0013) whose agent has this scorer as an
    `OnlineScorer`, with that agent's filter; runs with `Run.experiment` set are skipped
-   and counted (rule 8). Each job carries `trace_id` and `root_span_id` read from that stored
+   and counted (rule 8). Each job's `trace` (`JobTrace { trace_id, root_span_id }`) is read from that stored
    `Run`, never from the trace's own root span; runs without `root_span_id` are skipped
    and counted. So the score ids match the online path, and scores already present for
    the same scorer and run are replaced. Whether a run's content is stored is

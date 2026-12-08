@@ -30,7 +30,7 @@ use krusta_core::observe::{
     AggregateQuery, AggregateResult, ObserveEvent, SpanFilter, SpanQueryRequest, TraceFilter,
     TraceQueryRequest,
 };
-use krusta_core::online::{BackfillRequest, BackfillResponse};
+use krusta_core::online::{BackfillRequest, BackfillResponse, OnlineScoreJob};
 use krusta_core::run::{Run, RunPause, RunStatus, Usage};
 use krusta_core::score::{
     EvalVerdict, Score, ScoreInput, ScoreResult, ScoreThreshold, ScoreTurn, ScorerInfo,
@@ -133,6 +133,7 @@ fn generate() -> Result<BTreeMap<String, String>, String> {
         FeedbackResult,
         BackfillRequest,
         BackfillResponse,
+        OnlineScoreJob,
         ObserveEvent,
     );
     Ok(files)

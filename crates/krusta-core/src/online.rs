@@ -480,7 +480,8 @@ impl fmt::Debug for OnlineScorer {
 /// runs a job.
 ///
 /// Jobs written by a newer release are read back by older workers, so a field added
-/// later is optional, and unknown fields are ignored.
+/// later is optional, and unknown fields are ignored. Its JSON Schema is in
+/// `spec/schemas/`, for workers in other languages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct OnlineScoreJob {
@@ -655,11 +656,18 @@ mod tests {
             let back: FilterField = serde_json::from_value(json!(name)).unwrap();
             assert_eq!(back, parsed);
         }
-        let too_long = format!("context.{}", "k".repeat(MAX_CONTEXT_KEY_LEN + 1));
+        // The key's length is counted in characters, not bytes.
+        let longest = format!("context.{}", "é".repeat(MAX_CONTEXT_KEY_LEN));
+        assert_eq!(
+            field(&longest).context_key().map(|k| k.chars().count()),
+            Some(MAX_CONTEXT_KEY_LEN)
+        );
+        let too_long = format!("context.{}", "é".repeat(MAX_CONTEXT_KEY_LEN + 1));
         for bad in [
             "",
             "plan",
             "context.",
+            "context.\u{85}",
             "context.\n",
             too_long.as_str(),
             "Tenant_id",
