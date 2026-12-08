@@ -440,8 +440,8 @@ then such an owner fails to read with `backend`, never silently in `default`.
   the same id. A run that names a resource needs no check beyond the owner check of the
   thread it names, if any. `GET /v1/threads?resource_id=` lists only the caller's threads
   of that resource. Until stores filter by owner (`ThreadFilter.owner`, below), the
-  listing filters each page, so a page can hold fewer than `limit` items, as for traces,
-  and clients keep paging while `next_cursor` is set. Data kept per resource outside a
+  listing leaves out other callers' threads and fills the page as for traces ("Listing
+  pages", below). Data kept per resource outside a
   thread (tool data, future working memory or semantic recall) is keyed by the owner and
   the resource together; `ToolContext` carries both (`resource_id` and the run's
   `RequestContext`). The storage keys follow the same rule: a stored `Resource` is keyed
@@ -464,10 +464,20 @@ then such an owner fails to read with `backend`, never silently in `default`.
   checks the spans it read and answers a `truncated` detail as unknown (`404`), so runs
   beyond the 10 000th span are never left unchecked. A trace that names no run is
   visible only to callers without a principal. `TraceSummary.run_id` stays the root
-  span's run. The listing filters each page, so a page can hold fewer than `limit` items,
-  even none while `next_cursor` is set: clients keep paging. Span queries and
+  span's run. The listing leaves out the traces the caller may not see and fills the
+  page ("Listing pages", below). Span queries and
   aggregations (`POST /v1/spans/query`, `POST /v1/traces/aggregate`) need a tenant-level
   `ProjectRole::Owner` when authentication is on (RFC 0013, HTTP routes).
+- **Listing pages:** a listing that leaves out items the caller may not see
+  (`GET /v1/traces`, `POST /v1/traces/query`, `GET /v1/threads?resource_id=`) keeps
+  reading store pages until it holds `limit` visible items or the store has no more, and
+  returns `next_cursor` only when it continues right after the last item returned, so a
+  cursor never refers to an item the caller was not given and a page is short only when
+  it is the last one. Store cursors stay opaque: when a store page holds more visible
+  items than the listing needs, the listing reads the same position again with a smaller
+  `limit`, so the store's own cursor ends on the last item returned. The whole listing
+  runs under a timeout (the trace query timeout for traces, 10 seconds for threads) and
+  answers `timeout` past it, never a partial page with a cursor.
 - **Callers without a principal** (authentication off) see only what has no owner in
   their tenant, and share it with each other. With an authenticator set, a context
   without a principal is answered `401 unauthorized`, so an authenticator that forgets the
