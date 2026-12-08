@@ -55,6 +55,27 @@ paths:
                     items: { $ref: "../schemas/AgentInfo.schema.json" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
+  /v1/scorers:
+    get:
+      operationId: listScorers
+      summary: List scorers
+      description: >
+        The scorers registered on the server, by name: the ones experiments started on the
+        server and online scoring may use. Any authenticated caller may list them.
+      responses:
+        "200":
+          description: Scorers registered on the server, by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "../schemas/ScorerInfo.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/agents/{agent_id}/runs:
     parameters:
       - { $ref: "#/components/parameters/AgentId" }

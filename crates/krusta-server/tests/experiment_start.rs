@@ -531,6 +531,39 @@ async fn a_server_without_the_stores_cannot_start_experiments() {
     assert_eq!(body["error"]["code"], "unsupported");
 }
 
+#[tokio::test]
+async fn any_caller_lists_the_registered_scorers() {
+    let fixture = fixture_with(
+        None,
+        Limits {
+            per_tenant: 4,
+            total: 16,
+            tenants: true,
+        },
+    );
+    for token in [ACME, Some("acme:member")] {
+        let (status, body) =
+            call_as(&fixture.router, token, Method::GET, "/v1/scorers", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["items"],
+            json!([{
+                "name": "equals_expected",
+                "direction": "higher_is_better",
+                "kind": "code",
+                "description": "The answer equals the expected answer.",
+            }])
+        );
+    }
+    let (status, _) = call_as(&fixture.router, None, Method::GET, "/v1/scorers", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let router = Server::builder().build().unwrap().router();
+    let (status, body) = call(&router, Method::GET, "/v1/scorers", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"], json!([]));
+}
+
 #[test]
 fn scorer_names_and_the_experiment_limit_are_checked_when_built() {
     let err = Server::builder()

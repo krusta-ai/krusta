@@ -278,8 +278,8 @@ impl ServerBuilder {
 
     /// Registers a scorer by its name (RFC 0017), for experiments started on the server
     /// (`POST /v1/experiments`): as one of their scorers, or as the target of a scorer
-    /// experiment. Two scorers with the same name make [`build`](Self::build) fail with
-    /// `conflict`.
+    /// experiment. `GET /v1/scorers` lists them. Two scorers with the same name make
+    /// [`build`](Self::build) fail with `conflict`.
     pub fn scorer(mut self, scorer: Arc<dyn Scorer>) -> Self {
         self.scorers.push(scorer);
         self
