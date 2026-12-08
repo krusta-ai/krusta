@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use krusta_core::connector::ScoreStore;
-use krusta_core::feedback::{ScoreFilter, ScoreRecord, ScoreSource, ScoreTarget};
+use krusta_core::feedback::{MAX_TEXT_CHARS, ScoreFilter, ScoreRecord, ScoreSource, ScoreTarget};
 use krusta_core::id::{AgentId, DatasetItemId, ExperimentId, ScoreId, ScorerName, TenantId};
 use krusta_core::memory::MemoryScoreStore;
 use krusta_core::message::Message;
@@ -65,7 +65,10 @@ impl Scorer for Test {
             #[expect(clippy::panic, reason = "a scorer with a bug")]
             Behaviour::Panic => panic!("scorer bug"),
             Behaviour::Verbose => {
-                let score = self.0.score(ScoreValue::ONE).with_reason("x".repeat(4097));
+                let score = self
+                    .0
+                    .score(ScoreValue::ONE)
+                    .with_reason("x".repeat(MAX_TEXT_CHARS + 1));
                 Ok(score.into())
             }
             Behaviour::Impostor => {

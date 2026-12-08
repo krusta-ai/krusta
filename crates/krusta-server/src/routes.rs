@@ -115,7 +115,6 @@ pub(crate) fn id<T: TryFrom<String, Error = Error>>(raw: String) -> ApiResult<T>
 pub(crate) fn protected() -> Router<ServerState> {
     Router::new()
         .route("/agents", get(list_agents))
-        .route("/scorers", get(list_scorers))
         .route("/agents/{agent_id}/runs", post(create_run))
         .route("/runs", get(list_runs))
         .route("/runs/{run_id}", get(get_run))
@@ -130,6 +129,7 @@ pub(crate) fn protected() -> Router<ServerState> {
         .route("/threads/{thread_id}/messages", get(list_messages))
         .route("/traces", get(list_traces))
         .route("/traces/{trace_id}", get(get_trace))
+        .route("/scorers", get(list_scorers))
         .merge(
             // Trace and span queries and aggregations look inside traces the caller may
             // not own (RFC 0013, "HTTP routes"): a `has_span` or attribute condition
