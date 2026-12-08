@@ -205,7 +205,7 @@ export function ImportPanel({
           {partial && (
             <p className="text-xs text-subtle">
               The first {done} items were saved before the error, each batch as its own version. To import the rest,
-              pick a file without those rows: importing this one again would add them twice.
+              pick a file without those rows: importing this one again may add them twice.
             </p>
           )}
           <div className="flex items-center gap-3">

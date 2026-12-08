@@ -102,6 +102,7 @@ describe("dataset import", () => {
     expect(rows([{ id: "dsi_9", dataset_id: "ds_other", input: "a" }])).toEqual([
       { input: "a", metadata: { id: "dsi_9" }, source: source("items.json") },
     ]);
+    expect(rows([{ id: "x", input: "a", metadata: { id: "own" } }])[0]?.metadata).toEqual({ id: "own" });
     expect(rows([{ id: "case-1", input: "a" }, { id: 7, input: "b" }])).toEqual([
       { input: "a", metadata: { id: "case-1" }, source: source("items.json") },
       { input: "b", metadata: { id: 7 }, source: source("items.json") },
@@ -146,6 +147,15 @@ describe("dataset import", () => {
     expect(() => {
       checkRows([], 0);
     }).toThrow(ImportError);
+    expect(() => {
+      checkRows(
+        [
+          { item: { id: "dsi_1", input: 1 }, at: "line 1" },
+          { item: { id: "dsi_1", input: 2 }, at: "line 4" },
+        ],
+        0,
+      );
+    }).toThrow(/line 4 repeats item id dsi_1/);
   });
 
   it("splits writes by count and by size", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { datasetSearch } from "./dataset-search";
+import { datasetSearch, firstChars } from "./dataset-search";
 
 describe("datasetSearch", () => {
   it("keeps a valid version and search", () => {
@@ -11,5 +11,6 @@ describe("datasetSearch", () => {
     expect(datasetSearch({ version: 0, q: "" })).toEqual({});
     expect(datasetSearch({ version: 1.5, q: 7 })).toEqual({});
     expect(datasetSearch({ q: "x".repeat(300) }).q).toHaveLength(200);
+    expect(firstChars("a😀b", 2)).toBe("a😀");
   });
 });

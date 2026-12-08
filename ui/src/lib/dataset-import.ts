@@ -212,7 +212,8 @@ function jsonItem(value: unknown, at: string, fileName: string, datasetId: strin
     throw new ImportError(`The ${at}: \`metadata\` is an object.`);
   }
   const kept = Object.entries(rest).filter(([key]) => !SERVER_KEYS.has(key));
-  const meta = { ...(metadata ?? {}), ...Object.fromEntries(kept) };
+  // The item's own `metadata` wins over a top-level key of the same name.
+  const meta = { ...Object.fromEntries(kept), ...(metadata ?? {}) };
   if (Object.keys(meta).length > 0) item.metadata = meta;
   return item;
 }
@@ -265,6 +266,13 @@ export function checkRows(rows: ImportRow[], itemCount: number): void {
   if (rows.length === 0) throw new ImportError("The file gives no items.");
   for (const { item, at } of rows) {
     if (itemBytes(item) > MAX_ITEM_BYTES) throw new ImportError(`The ${at} is larger than 1 MiB.`);
+  }
+  // One write refuses an id twice; across batches the second would silently win.
+  const ids = new Set<string>();
+  for (const { item, at } of rows) {
+    if (item.id === undefined) continue;
+    if (ids.has(item.id)) throw new ImportError(`The ${at} repeats item id ${item.id}.`);
+    ids.add(item.id);
   }
   // Items with an id may update existing ones: only new items count against the cap.
   const added = rows.filter((r) => r.item.id === undefined).length;

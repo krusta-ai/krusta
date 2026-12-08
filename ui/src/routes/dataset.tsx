@@ -14,6 +14,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/input";
 import { preview } from "@/lib/dataset-import";
+import { firstChars } from "@/lib/dataset-search";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 50;
@@ -203,7 +204,7 @@ function DatasetView({ datasetId }: { datasetId: string }) {
                     onSubmit={(e) => {
                       e.preventDefault();
                       const text = search.trim();
-                      setFilter({ q: text === "" ? undefined : text.slice(0, 200) });
+                      setFilter({ q: text === "" ? undefined : firstChars(text, 200) });
                     }}
                   >
                     <Search className="pointer-events-none absolute left-2.5 size-3.5 text-subtle" aria-hidden />
