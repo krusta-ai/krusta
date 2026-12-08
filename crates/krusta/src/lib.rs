@@ -7,13 +7,14 @@
 //!
 //! **Status: 0.1.0-alpha.1, the pre-release that closes phase 1.** Pre-releases may break
 //! anything: pin the exact version, `krusta = "=0.1.0-alpha.1"`. It has the core contracts
-//! (types, errors, connector traits, in-memory backends), the agent runtime (feature `agent`, on by default),
-//! pluggable backends behind features: `postgres`, `redis`, `sqlite`, `cloudflare`,
-//! `daytona`, `mcp` and `otlp` (traces to any OpenTelemetry backend), message history
-//! memory for agents ([`history`]), agent tools for code execution and workspace files on
-//! any sandbox behind `sandbox`, built-in tools (`http_fetch`, `ask_user`) behind `tools`,
-//! scorers and evals behind `evals` (a preview), and the Studio web UI behind `studio`, the HTTP API v1 server behind `server` and its
-//! Rust client behind `client`. The CLI is the `krusta-cli` crate.
+//! (types, errors, connector traits, in-memory backends), the agent runtime (feature
+//! `agent`, on by default), pluggable backends behind features: `postgres`, `redis`,
+//! `sqlite`, `cloudflare`, `daytona`, `mcp` and `otlp` (traces to any OpenTelemetry
+//! backend), message history memory for agents ([`history`]), agent tools for code
+//! execution and workspace files on any sandbox behind `sandbox`, built-in tools
+//! (`http_fetch`, `ask_user`) behind `tools`, scorers and evals behind `evals` (a preview),
+//! the Studio web UI behind `studio`, the HTTP API v1 server behind `server` and its Rust
+//! client behind `client`. The CLI is the `krusta-cli` crate.
 //!
 //! ```
 //! use krusta::prelude::*;
