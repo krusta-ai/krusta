@@ -267,7 +267,7 @@
         },
         "max_retries": {
           "default": 1,
-          "description": "Extra attempts for an item whose target failed with a retryable error. 0 to 5,\ndefault 1. Never retried: mock failures, an attempt that ran past\n`item_timeout_ms`, cancellation, and an attempt that made a live tool call.",
+          "description": "Extra attempts for an item whose target failed with a retryable error. 0 to 5,\ndefault 1. Never retried: mock failures, an attempt that ran past\n`item_timeout_ms`, cancellation, an attempt that made a live tool call, and any\nattempt of a target that calls tools without serving mocks (nothing says whether\nit ran one).",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"

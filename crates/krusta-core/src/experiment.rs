@@ -374,7 +374,9 @@ pub struct ExperimentConfig {
     pub hook_timeout_ms: u64,
     /// Extra attempts for an item whose target failed with a retryable error. 0 to 5,
     /// default 1. Never retried: mock failures, an attempt that ran past
-    /// `item_timeout_ms`, cancellation, and an attempt that made a live tool call.
+    /// `item_timeout_ms`, cancellation, an attempt that made a live tool call, and any
+    /// attempt of a target that calls tools without serving mocks (nothing says whether
+    /// it ran one).
     pub max_retries: u32,
     /// Default for items that do not set their own.
     pub unmocked_tool_policy: UnmockedToolPolicy,
