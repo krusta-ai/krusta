@@ -7,26 +7,32 @@
 //! or not at all. Every write goes through [`SqliteStore::write`], so a write that waits
 //! too long for the database lock answers `timeout`. `prune_scores` deletes the oldest
 //! scores first, ties broken by tenant then id, like the memory store.
+//!
+//! Annotation queues and their entries (`krusta_annotation_queues`,
+//! `krusta_queue_entries`) live in [`crate::annotation`]; the trait methods here call it.
 
 use async_trait::async_trait;
 use krusta_core::connector::ScoreStore;
 use krusta_core::feedback::{
-    ScoreFilter, ScoreRecord, ScoreSource, ScoreTarget, check_experiment_batch, check_prune_limit,
+    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreFilter, ScoreRecord, ScoreSource,
+    ScoreTarget, check_entry_batch, check_experiment_batch, check_prune_limit, check_review_batch,
     check_score_batch,
 };
-use krusta_core::id::{DatasetItemId, ExperimentId, ScoreId, TenantId};
-use krusta_core::page::{Page, PageRequest, ScoreCursor};
+use krusta_core::id::{AnnotationQueueId, DatasetItemId, ExperimentId, ScoreId, TenantId};
+use krusta_core::page::{EntryCursor, Page, PageRequest, QueueCursor, ScoreCursor};
+use krusta_core::principal::PrincipalKey;
 use krusta_core::time::Timestamp;
+use krusta_core::trace::TraceId;
 use krusta_core::{Error, Result};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 
-use crate::SqliteStore;
 use crate::store::{collect_rows, from_json, get, to_json};
+use crate::{SqliteStore, annotation};
 
 /// Inserts or replaces one record, keeping the stored `created_at`. The caller checked
 /// it.
-fn upsert(tx: &Transaction<'_>, score: &ScoreRecord) -> Result<()> {
+pub(crate) fn upsert(tx: &Transaction<'_>, score: &ScoreRecord) -> Result<()> {
     let stored: Option<i64> = tx
         .query_row(
             "SELECT created_at FROM krusta_scores WHERE tenant_id = ?1 AND id = ?2",
@@ -325,6 +331,130 @@ impl ScoreStore for SqliteStore {
             .await?;
         Ok(u64::try_from(deleted).unwrap_or(u64::MAX))
     }
+
+    async fn put_queue(&self, queue: &AnnotationQueue) -> Result<()> {
+        let queue = queue.clone();
+        self.write(move |tx| {
+            queue.validate()?;
+            annotation::put_queue(tx, &queue)
+        })
+        .await
+    }
+
+    async fn get_queue(
+        &self,
+        tenant: &TenantId,
+        id: &AnnotationQueueId,
+    ) -> Result<Option<AnnotationQueue>> {
+        let (tenant, id) = (tenant.clone(), id.clone());
+        self.call(move |conn| annotation::get_queue(conn, &tenant, &id))
+            .await
+    }
+
+    async fn list_queues(
+        &self,
+        tenant: &TenantId,
+        page: &PageRequest,
+    ) -> Result<Page<AnnotationQueue>> {
+        let cursor = page
+            .cursor
+            .as_deref()
+            .map(QueueCursor::try_from)
+            .transpose()?;
+        let (tenant, limit) = (tenant.clone(), page.limit_plus_one());
+        let rows = self
+            .call(move |conn| annotation::list_queues(conn, &tenant, cursor.as_ref(), limit))
+            .await?;
+        let (items, next_cursor) =
+            page.split_overfetch(rows, |last| QueueCursor::after(last).to_string());
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn delete_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<()> {
+        let (tenant, id) = (tenant.clone(), id.clone());
+        self.write(move |tx| annotation::delete_queue(tx, &tenant, &id))
+            .await
+    }
+
+    async fn add_to_queue(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        traces: &[EntryTarget],
+    ) -> Result<()> {
+        let (tenant, queue, traces) = (tenant.clone(), queue.clone(), traces.to_vec());
+        let now = Timestamp::now();
+        self.write(move |tx| {
+            check_entry_batch(&traces)?;
+            annotation::add_to_queue(tx, &tenant, &queue, &traces, now)
+        })
+        .await
+    }
+
+    async fn assign(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+        to: Option<&PrincipalKey>,
+    ) -> Result<()> {
+        let (tenant, queue, trace, to) =
+            (tenant.clone(), queue.clone(), trace.clone(), to.cloned());
+        self.write(move |tx| annotation::assign(tx, &tenant, &queue, &trace, to.as_ref()))
+            .await
+    }
+
+    async fn list_queue_entries(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        status: Option<ReviewStatus>,
+        page: &PageRequest,
+    ) -> Result<Page<QueueEntry>> {
+        let status = status
+            .map(|status| {
+                status
+                    .as_str()
+                    .ok_or_else(|| Error::invalid_input("cannot list entries of an unknown status"))
+            })
+            .transpose()?;
+        let cursor = page
+            .cursor
+            .as_deref()
+            .map(EntryCursor::try_from)
+            .transpose()?;
+        let (tenant, queue, limit) = (tenant.clone(), queue.clone(), page.limit_plus_one());
+        let rows = self
+            .call(move |conn| {
+                annotation::list_entries(conn, &tenant, &queue, status, cursor.as_ref(), limit)
+            })
+            .await?;
+        let (items, next_cursor) =
+            page.split_overfetch(rows, |last| EntryCursor::after(last).to_string());
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn submit_review(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+        reviewer: Option<&PrincipalKey>,
+        scores: &[ScoreRecord],
+    ) -> Result<()> {
+        let (tenant, queue, trace, reviewer, scores) = (
+            tenant.clone(),
+            queue.clone(),
+            trace.clone(),
+            reviewer.cloned(),
+            scores.to_vec(),
+        );
+        self.write(move |tx| {
+            check_review_batch(&tenant, &queue, &trace, reviewer.as_ref(), &scores)?;
+            annotation::submit_review(tx, &tenant, &queue, &trace, reviewer.as_ref(), &scores)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -381,6 +511,118 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
         assert!(std::error::Error::source(&err).is_some());
+    }
+
+    /// A store with one queue and one entry whose status (`skipped`) a newer version wrote.
+    async fn queue_with_a_skipped_entry() -> (SqliteStore, TenantId, AnnotationQueue, TraceId) {
+        use krusta_core::feedback::{CreateQueueRequest, RubricField, RubricKind};
+
+        let store = SqliteStore::in_memory().unwrap();
+        let tenant = TenantId::local();
+        let field = RubricField::new(ScorerName::try_from("ok").unwrap(), RubricKind::Boolean);
+        let queue = AnnotationQueue::new(
+            tenant.clone(),
+            AnnotationQueueId::generate(),
+            CreateQueueRequest::new("review", vec![field]),
+            Timestamp(1),
+        );
+        store.put_queue(&queue).await.unwrap();
+        let trace = TraceId::from_u128(1);
+        store
+            .add_to_queue(&tenant, &queue.id, &[EntryTarget::new(trace.clone(), None)])
+            .await
+            .unwrap();
+        store
+            .call(|conn| {
+                conn.execute(
+                    "UPDATE krusta_queue_entries SET status = 'skipped', \
+                     record = json_set(record, '$.status', 'skipped')",
+                    [],
+                )
+                .map_err(Error::backend)
+            })
+            .await
+            .unwrap();
+        let page = PageRequest::first(10);
+        let listed = store
+            .list_queue_entries(&tenant, &queue.id, None, &page)
+            .await
+            .unwrap();
+        assert_eq!(listed.items[0].status, ReviewStatus::Unknown);
+        (store, tenant, queue, trace)
+    }
+
+    /// An entry whose status a newer version wrote cannot be reviewed, and the refused
+    /// review deletes and writes nothing.
+    #[tokio::test]
+    async fn entries_of_an_unknown_status_are_not_reviewed() {
+        let (store, tenant, queue, trace) = queue_with_a_skipped_entry().await;
+        let graded = Score::new(
+            ScorerName::try_from("ok").unwrap(),
+            ScoreValue::ONE,
+            ScoreDirection::HigherIsBetter,
+            ScorerKind::Human,
+        );
+        let target = ScoreTarget::Trace {
+            trace_id: trace.clone(),
+            span_id: None,
+            run_id: None,
+        };
+        let source = ScoreSource::Annotation {
+            queue_id: queue.id.clone(),
+        };
+        let record =
+            ScoreRecord::new(tenant.clone(), target, source, graded, None, Timestamp(2)).unwrap();
+        let err = store
+            .submit_review(
+                &tenant,
+                &queue.id,
+                &trace,
+                None,
+                std::slice::from_ref(&record),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unsupported);
+        assert_eq!(store.get_score(&tenant, &record.id).await.unwrap(), None);
+    }
+
+    /// Assigning an entry whose status a newer version wrote works and keeps that status.
+    #[tokio::test]
+    async fn assigning_keeps_an_unknown_status() {
+        let (store, tenant, queue, trace) = queue_with_a_skipped_entry().await;
+        let reviewer = PrincipalKey::try_from("user:ana").unwrap();
+        store
+            .assign(&tenant, &queue.id, &trace, Some(&reviewer))
+            .await
+            .unwrap();
+        let stored = |store: SqliteStore| async move {
+            store
+                .call(|conn| {
+                    conn.query_row(
+                        "SELECT status, json_extract(record, '$.status'), \
+                         json_extract(record, '$.assigned_to') FROM krusta_queue_entries",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(Error::backend)
+                })
+                .await
+                .unwrap()
+        };
+        let skipped = || ("skipped".to_owned(), "skipped".to_owned());
+        let (status, in_record, assigned): (String, String, Option<String>) =
+            stored(store.clone()).await;
+        assert_eq!((status, in_record), skipped());
+        assert_eq!(assigned.as_deref(), Some("user:ana"));
+        store
+            .assign(&tenant, &queue.id, &trace, None)
+            .await
+            .unwrap();
+        let (status, in_record, assigned): (String, String, Option<String>) =
+            stored(store.clone()).await;
+        assert_eq!((status, in_record), skipped());
+        assert_eq!(assigned, None);
     }
 
     #[tokio::test]

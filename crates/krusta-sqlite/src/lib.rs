@@ -44,6 +44,8 @@
 //! Schema version 11 adds `krusta_experiments`, `krusta_experiment_results` and
 //! `krusta_experiment_tombstones`, the experiment store of RFC 0017
 //! ([`ExperimentStore`](krusta_core::connector::ExperimentStore)).
+//! Schema version 12 adds `krusta_annotation_queues` and `krusta_queue_entries`, the
+//! annotation queues of the score store (RFC 0017).
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
 //! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
 //! this crate builds satisfies it. Opening an up-to-date database only reads
@@ -105,6 +107,7 @@
 //! }
 //! ```
 
+mod annotation;
 mod dataset;
 mod experiment;
 mod score;

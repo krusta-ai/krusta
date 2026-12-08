@@ -691,6 +691,16 @@ async fn broken_reviews_write_nothing(store: impl ScoreStore) {
         ids(&kept),
         "a refused review deletes and writes nothing"
     );
+    // A refused review of trace 2, still waiting, leaves it waiting.
+    let wrong = answer(&q, "tone", &trace(1), Some(&ana));
+    assert_eq!(
+        code(
+            store
+                .submit_review(&t, &q.id, &trace(2), Some(&ana), &[wrong])
+                .await
+        ),
+        ErrorCode::Internal
+    );
     assert_eq!(
         all_entries(&store, &q, None, 10).await,
         before,
