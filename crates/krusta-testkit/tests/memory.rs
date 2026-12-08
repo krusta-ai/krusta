@@ -277,6 +277,8 @@ async fn memory_score_store_conforms() {
     krusta_testkit::score_store::run_all(|| shared.clone()).await;
     krusta_testkit::score_store::run_queues(MemoryScoreStore::new, tokio::time::sleep).await;
     krusta_testkit::score_store::run_queues(|| shared.clone(), tokio::time::sleep).await;
+    krusta_testkit::score_store::run_stats(MemoryScoreStore::new).await;
+    krusta_testkit::score_store::run_stats(|| shared.clone()).await;
 }
 
 #[tokio::test]
