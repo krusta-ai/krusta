@@ -334,6 +334,19 @@ impl ScoreStore for MemoryScoreStore {
         Ok(())
     }
 
+    async fn get_queue_entry(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+    ) -> Result<Option<QueueEntry>> {
+        let queues = lock(&self.queues)?;
+        Ok(queues
+            .entries(tenant, queue)?
+            .and_then(|entries| entries.get(trace))
+            .cloned())
+    }
+
     async fn list_queue_entries(
         &self,
         tenant: &TenantId,

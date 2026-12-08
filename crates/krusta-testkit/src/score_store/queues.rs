@@ -37,6 +37,7 @@ where
     entries_are_added_once_and_listed_oldest_first(make(), &wait).await;
     entries_filter_by_status_and_refuse_bad_batches(make()).await;
     entries_are_assigned(make()).await;
+    entries_are_read_one_at_a_time(make()).await;
     absent_queues_and_entries_are_not_found(make()).await;
     reviews_replace_the_reviewers_records(make()).await;
     anonymous_reviews_replace_each_other(make()).await;
@@ -447,6 +448,63 @@ async fn entries_are_assigned(store: impl ScoreStore) {
         .expect("assign");
     let listed = all_entries(&store, &q, None, 10).await;
     assert_eq!(listed[0].assigned_to, None, "`None` clears it");
+}
+
+async fn entries_are_read_one_at_a_time(store: impl ScoreStore) {
+    let t = tenant("queue-get-entry");
+    let q = queue(&t, "q", 1_000);
+    assert_eq!(
+        code(store.get_queue_entry(&t, &q.id, &trace(1)).await),
+        ErrorCode::NotFound,
+        "an absent queue is not_found"
+    );
+    put(&store, &q).await;
+    assert_eq!(
+        store
+            .get_queue_entry(&t, &q.id, &trace(1))
+            .await
+            .expect("get_queue_entry"),
+        None,
+        "an absent entry is None"
+    );
+    store
+        .add_to_queue(&t, &q.id, &entries([1, 2]))
+        .await
+        .expect("add_to_queue");
+    let bea = author("user:bea");
+    store
+        .assign(&t, &q.id, &trace(2), Some(&bea))
+        .await
+        .expect("assign");
+    let listed = all_entries(&store, &q, None, 10).await;
+    for entry in &listed {
+        assert_eq!(
+            store
+                .get_queue_entry(&t, &q.id, &entry.trace_id)
+                .await
+                .expect("get_queue_entry")
+                .as_ref(),
+            Some(entry),
+            "an entry reads back as it is listed"
+        );
+    }
+    let other = tenant("queue-get-entry-other");
+    assert_eq!(
+        code(store.get_queue_entry(&other, &q.id, &trace(1)).await),
+        ErrorCode::NotFound,
+        "another tenant does not see the queue"
+    );
+    let mut in_other = q.clone();
+    in_other.tenant_id = other.clone();
+    put(&store, &in_other).await;
+    assert_eq!(
+        store
+            .get_queue_entry(&other, &q.id, &trace(1))
+            .await
+            .expect("get_queue_entry"),
+        None,
+        "the same queue id in another tenant has its own entries"
+    );
 }
 
 async fn absent_queues_and_entries_are_not_found(store: impl ScoreStore) {

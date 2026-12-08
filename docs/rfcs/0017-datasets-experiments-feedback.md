@@ -1712,6 +1712,10 @@ pub trait ScoreStore: Send + Sync {
     /// Oldest `added_at` first, then by trace id. `not_found` for an absent queue.
     async fn list_queue_entries(&self, tenant: &TenantId, queue: &AnnotationQueueId,
         status: Option<ReviewStatus>, page: &PageRequest) -> Result<Page<QueueEntry>>;
+    /// One entry; `None` when the trace is not in the queue, `not_found` for an absent
+    /// queue.
+    async fn get_queue_entry(&self, tenant: &TenantId, queue: &AnnotationQueueId,
+        trace: &TraceId) -> Result<Option<QueueEntry>>;
     /// In one atomic step: deletes the `Annotation` records of this queue, `reviewer`
     /// and trace, writes `scores`, and marks the entry reviewed by `reviewer`. So a
     /// field left out of a second review does not linger. `not_found` when the entry

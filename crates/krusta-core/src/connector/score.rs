@@ -42,7 +42,8 @@ use crate::trace::TraceId;
 ///   same for every entry of one call); a trace already in the queue is left as it is.
 ///   An entry is keyed by its trace.
 /// - `assign` sets or clears `assigned_to`; `list_queue_entries` lists oldest `added_at`
-///   first, then by trace id, optionally only one status (`Unknown` is `invalid_input`).
+///   first, then by trace id, optionally only one status (`Unknown` is `invalid_input`);
+///   `get_queue_entry` reads one entry, `None` when the trace is not in the queue.
 /// - `submit_review`, in one atomic step, deletes the
 ///   [`Annotation`](crate::feedback::ScoreSource::Annotation) records of this queue,
 ///   reviewer and trace, writes `scores` (the rules of `put_scores`), and marks the entry
@@ -54,7 +55,8 @@ use crate::trace::TraceId;
 ///   entry in an `Unknown` status (written by a newer version) is `unsupported`, and
 ///   nothing is written on any error.
 /// - A queue or entry that is absent is `not_found` for `add_to_queue`, `assign`,
-///   `list_queue_entries` and `submit_review`; deletes are idempotent.
+///   `list_queue_entries` and `submit_review`, and an absent queue for
+///   `get_queue_entry`; deletes are idempotent.
 ///
 /// Score analytics (`score_stats`) arrive in a later step, as a provided method that
 /// answers `unsupported`.
@@ -177,6 +179,18 @@ pub trait ScoreStore: Send + Sync {
         Err(queues_unsupported())
     }
 
+    /// The entry of `trace` in `queue`, or `None` when the trace is not in it. The
+    /// default answers `unsupported`.
+    async fn get_queue_entry(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+    ) -> Result<Option<QueueEntry>> {
+        let _ = (tenant, queue, trace);
+        Err(queues_unsupported())
+    }
+
     /// Replaces `reviewer`'s review of `trace` in `queue` with `scores` and marks the
     /// entry reviewed, atomically. The default answers `unsupported`.
     async fn submit_review(
@@ -279,6 +293,11 @@ mod tests {
                 .code(),
             store
                 .list_queue_entries(&tenant, &id, None, &page)
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .get_queue_entry(&tenant, &id, &trace)
                 .await
                 .unwrap_err()
                 .code(),

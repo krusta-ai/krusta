@@ -616,6 +616,14 @@ macro_rules! forward {
             ) -> Result<Page<QueueEntry>> {
                 (**self).list_queue_entries(tenant, queue, status, page).await
             }
+            async fn get_queue_entry(
+                &self,
+                tenant: &TenantId,
+                queue: &AnnotationQueueId,
+                trace: &TraceId,
+            ) -> Result<Option<QueueEntry>> {
+                (**self).get_queue_entry(tenant, queue, trace).await
+            }
             async fn submit_review(
                 &self,
                 tenant: &TenantId,
