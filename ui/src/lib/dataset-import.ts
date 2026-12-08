@@ -3,6 +3,7 @@
 // one format only).
 
 import type { ItemSource, NewItem } from "../api/types";
+import { isName } from "./names";
 import { parseCsv } from "./csv";
 
 /** Most items one write may hold (the server's `MAX_WRITE_ITEMS`). */
@@ -148,9 +149,6 @@ function importSource(fileName: string): ItemSource {
  */
 const SERVER_KEYS = new Set(["dataset_id", "version", "created_at", "source"]);
 
-/** Scorer names the server takes (`ScorerName`). */
-const SCORER_NAME = /^[A-Za-z0-9_-]{1,64}$/;
-
 /** Most scorers, and most tool mocks, an item names (the server's `MAX_LIST_ENTRIES`). */
 const MAX_LIST_ENTRIES = 100;
 
@@ -189,7 +187,7 @@ function jsonItem(value: unknown, at: string, fileName: string, datasetId: strin
       throw new ImportError(`The ${at}: \`scorers\` is a list of at most ${MAX_LIST_ENTRIES} names.`);
     }
     const names: unknown[] = scorers;
-    const bad = names.find((s) => typeof s !== "string" || !SCORER_NAME.test(s));
+    const bad = names.find((s) => typeof s !== "string" || !isName(s));
     if (bad !== undefined) {
       throw new ImportError(`The ${at}: scorer ${JSON.stringify(bad)} is not 1 to 64 letters, digits, - or _.`);
     }
