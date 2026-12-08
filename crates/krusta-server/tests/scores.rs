@@ -543,6 +543,17 @@ async fn without_a_score_store_the_routes_are_unsupported() {
         .router();
     let (_, body) = call(&router, OWNER, Method::GET, "/v1/scores", None).await;
     assert_eq!(body["error"]["code"], "unsupported");
+    let aggregation = json!({"filter": {"from": 0, "to": 1000}, "measures": [{"type": "count"}]});
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::POST,
+        "/v1/scores/stats",
+        Some(aggregation),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body["error"]["code"], "unsupported");
     let run = RunId::generate();
     let (_, body) = call(
         &router,
@@ -810,4 +821,94 @@ async fn an_unknown_principal_cannot_send_feedback() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"]["code"], "policy_denied");
+}
+
+#[tokio::test]
+async fn score_stats_are_for_tenant_owners() {
+    let fixture = fixture();
+    let run = run_of(&fixture.store, "ana", true).await;
+    let bobs = run_of(&fixture.store, "bob", false).await;
+    for (token, run, up) in [(ANA, &run, true), (BOB, &bobs, false)] {
+        let (status, body) = call(
+            &fixture.router,
+            token,
+            Method::POST,
+            "/v1/feedback",
+            Some(thumbs(run, up)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    online_score(&fixture, &run).await;
+    let now = Timestamp::now().0;
+    let query = json!({
+        "filter": {"from": now - 3_600_000, "to": now + 60_000},
+        "group_by": [{"type": "source"}],
+        "measures": [{"type": "count"}, {"type": "value", "agg": {"type": "avg"}}],
+    });
+
+    // The tenant's scores of the last hour, grouped by source: the two feedback records,
+    // not the online score written at 5 ms after the epoch.
+    let (status, body) = call(
+        &fixture.router,
+        OWNER,
+        Method::POST,
+        "/v1/scores/stats",
+        Some(query.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "rows": [
+                {"group": ["feedback"], "values": [2.0, 0.5]},
+            ],
+            "truncated": false,
+        })
+    );
+
+    // Members and project owners are refused before the body is read.
+    for token in [ANA, PROJECT_OWNER] {
+        let (status, body) = call(
+            &fixture.router,
+            token,
+            Method::POST,
+            "/v1/scores/stats",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "policy_denied");
+    }
+
+    // A query without a bounded range, or with an unknown field, is refused.
+    for bad in [
+        json!({"filter": {"from": 0}, "measures": [{"type": "count"}]}),
+        json!({"filter": {"from": 0, "to": 1, "scorer_nme": "x"}, "measures": [{"type": "count"}]}),
+        json!({"filter": {"from": 0, "to": 1}, "measures": [{"type": "median"}]}),
+    ] {
+        let (status, body) = call(
+            &fixture.router,
+            OWNER,
+            Method::POST,
+            "/v1/scores/stats",
+            Some(bad),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_input");
+    }
+
+    // Another tenant sees nothing.
+    let (status, body) = call(
+        &fixture.router,
+        OTHER_TENANT,
+        Method::POST,
+        "/v1/scores/stats",
+        Some(query),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"], json!([]));
 }

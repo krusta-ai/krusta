@@ -702,6 +702,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/scores/stats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Aggregate the tenant's scores
+         * @description Measures the scores that match `filter` (its `from` and `to` are required, at most 400 days apart, `from` not negative), grouped by `group_by` (scorer, source, label, author) and optionally split into buckets of `bucket_ms` (1 second to 31 days) on `created_at`. The top `limit` groups (1 to 1000, default 100) by the first measure are kept, ties ordered by the group values (bytewise, null last). Needs the `owner` role at the tenant level when authentication is on (403 policy_denied otherwise). A store that cannot aggregate answers 501 unsupported.
+         */
+        post: operations["scoreStats"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/scores/{score_id}": {
         parameters: {
             query?: never;
@@ -3992,6 +4012,101 @@ export interface components {
             updated_at: components["schemas"]["Timestamp"];
         };
         /**
+         * @description [`ScoreSource`] without its fields, for filters. Request-only: no fallback variant, so
+         *     an unknown kind is refused when the filter is read.
+         */
+        ScoreSourceKind: "experiment" | "online" | "feedback" | "annotation";
+        /**
+         * @description Which scores to list or aggregate. Every field set must match. Unknown fields are
+         *     refused, so a misspelled one does not widen the selection.
+         */
+        ScoreFilter: {
+            /** @description Only scores by this author. */
+            author?: components["schemas"]["PrincipalKey"] | null;
+            /** @description Only items of this experiment. */
+            experiment_id?: components["schemas"]["ExperimentId"] | null;
+            /**
+             * @description `created_at` at or after, in milliseconds. Required, and not negative, in a
+             *     [`ScoreAggregateQuery`].
+             */
+            from?: components["schemas"]["Timestamp"] | null;
+            /** @description Only reviews of this queue. */
+            queue_id?: components["schemas"]["AnnotationQueueId"] | null;
+            /**
+             * @description Every target that names this run (`trace` with that `run_id`, `run`,
+             *     `experiment_item` with that `run_id`).
+             */
+            run_id?: components["schemas"]["RunId"] | null;
+            /** @description Only this scorer (or feedback name, or review field). */
+            scorer?: components["schemas"]["ScorerName"] | null;
+            /** @description Only this source, without its fields. */
+            source?: components["schemas"]["ScoreSourceKind"] | null;
+            /**
+             * @description `created_at` before, in milliseconds. Required in a [`ScoreAggregateQuery`], at
+             *     most 400 days after `from`.
+             */
+            to?: components["schemas"]["Timestamp"] | null;
+            /** @description Every target that names this trace (`trace` and `experiment_item`). */
+            trace_id?: components["schemas"]["TraceId"] | null;
+        };
+        /**
+         * @description A grouping key of a score aggregation. Tagged with `type`; request-only, so an unknown
+         *     one is refused.
+         */
+        ScoreDimension: {
+            /** @constant */
+            type: "scorer";
+        } | {
+            /** @constant */
+            type: "source";
+        } | {
+            /** @constant */
+            type: "label";
+        } | {
+            /** @constant */
+            type: "author";
+        };
+        /** @description A number computed over the scores of a group. Tagged with `type`; request-only. */
+        ScoreMeasure: {
+            /** @constant */
+            type: "count";
+        } | {
+            /** @description How to combine. */
+            agg: components["schemas"]["NumericAgg"];
+            /** @constant */
+            type: "value";
+        };
+        /**
+         * ScoreAggregateQuery
+         * @description The body of `POST /v1/scores/stats`: scores matching `filter`, grouped by `group_by`,
+         *     measured by `measures`, optionally split into buckets of `bucket_ms` aligned at
+         *     multiples of it since the Unix epoch (on `created_at`).
+         *
+         *     Built with [`ScoreAggregateQuery::new`] and its setters, or read from JSON; both check
+         *     RFC 0013's limits: `filter.from` and `filter.to` both set, `from` not before the Unix
+         *     epoch and at most 400 days before `to`,
+         *     0 to 3 dimensions, 1 to 10 measures, buckets of 1 second to 31 days, a `limit` of 1 to
+         *     1000 groups (default 100), and at most 10 000 rows.
+         */
+        "ScoreAggregateQuery.schema": {
+            /**
+             * Format: uint64
+             * @description Bucket width in milliseconds (1 second to 31 days). Absent: one bucket.
+             */
+            bucket_ms?: number | null;
+            /** @description Which scores; `from` and `to` are required, at most 400 days apart. */
+            filter: components["schemas"]["ScoreFilter"];
+            /** @description 0 to 3 dimensions. */
+            group_by?: components["schemas"]["ScoreDimension"][];
+            /**
+             * Format: uint32
+             * @description Groups returned at most, by the first measure descending (1 to 1000, default 100).
+             */
+            limit?: number | null;
+            /** @description 1 to 10 measures. */
+            measures: components["schemas"]["ScoreMeasure"][];
+        };
+        /**
          * ScoreUpdate
          * @description The body of `PUT /v1/scores/{id}`: the parts of a record people may change. It
          *     replaces them: an absent `comment` clears it and absent `metadata` empties it, so
@@ -5461,6 +5576,33 @@ export interface operations {
                         items: components["schemas"]["ScoreRecord.schema"][];
                         next_cursor?: string;
                     };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    scoreStats: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScoreAggregateQuery.schema"];
+            };
+        };
+        responses: {
+            /** @description One row per group and bucket that holds scores. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AggregateResult.schema"];
                 };
             };
             401: components["responses"]["Unauthorized"];

@@ -245,15 +245,16 @@ impl ServerBuilder {
     }
 
     /// Serves feedback and scores from `scores` (RFC 0017): `POST /v1/feedback`,
-    /// `GET /v1/runs/{id}/scores`, `GET /v1/traces/{id}/scores`, `GET /v1/scores` and
-    /// `GET, DELETE /v1/scores/{id}`. Without it those routes answer `unsupported`.
+    /// `GET /v1/runs/{id}/scores`, `GET /v1/traces/{id}/scores`, `GET /v1/scores`,
+    /// `POST /v1/scores/stats` and `GET, PUT, DELETE /v1/scores/{id}`. Without it those
+    /// routes answer `unsupported`.
     ///
     /// With authentication on, a caller sends feedback on the runs and traces it may read
-    /// and becomes its author. Listing every score of the tenant needs the `owner` role at
-    /// the tenant level (`policy_denied` otherwise); the scores of one run or trace show a
-    /// tenant owner every record and any other reader only the feedback it wrote. A
-    /// feedback or review record can be read and deleted by its author, every record by a
-    /// tenant owner. Feedback by trace id alone needs the trace store
+    /// and becomes its author. Listing and aggregating the tenant's scores need the
+    /// `owner` role at the tenant level (`policy_denied` otherwise); the scores of one run
+    /// or trace show a tenant owner every record and any other reader only the feedback it
+    /// wrote. A feedback or review record can be read, changed and deleted by its author,
+    /// every record by a tenant owner. Feedback by trace id alone needs the trace store
     /// ([`trace_store`](Self::trace_store)).
     pub fn scores(mut self, scores: Arc<dyn ScoreStore>) -> Self {
         self.evals.scores = Some(scores);
