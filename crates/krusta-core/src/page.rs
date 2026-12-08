@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::connector::Thread;
 use crate::experiment::Experiment;
-use crate::feedback::ScoreRecord;
-use crate::id::{ExperimentId, ScoreId};
+use crate::feedback::{AnnotationQueue, QueueEntry, ScoreRecord};
+use crate::id::{AnnotationQueueId, ExperimentId, ScoreId};
 use crate::time::Timestamp;
 use crate::trace::{SpanId, TraceId, UnixNanos};
 use crate::{Error, Result};
@@ -496,6 +496,131 @@ impl fmt::Display for ExperimentCursor {
     }
 }
 
+/// Keyset cursor of [`ScoreStore::list_queues`](crate::connector::ScoreStore::list_queues):
+/// the `created_at` and id of the last queue of a page. Queues are listed newest first,
+/// then by id. Encoded as `<created_at millis>:<queue id>`.
+///
+/// ```
+/// use krusta_core::page::QueueCursor;
+/// use krusta_core::id::AnnotationQueueId;
+/// use krusta_core::time::Timestamp;
+///
+/// let cursor = QueueCursor { created_at: Timestamp(42), id: AnnotationQueueId::try_from("aq_1")? };
+/// assert_eq!(cursor.to_string(), "42:aq_1");
+/// assert_eq!(QueueCursor::try_from("42:aq_1")?, cursor);
+/// assert!(QueueCursor::try_from("aq_1").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueCursor {
+    /// `created_at` of the last queue of the previous page.
+    pub created_at: Timestamp,
+    /// Id of the last queue of the previous page.
+    pub id: AnnotationQueueId,
+}
+
+impl QueueCursor {
+    /// The cursor that continues after `queue`.
+    #[must_use]
+    pub fn after(queue: &AnnotationQueue) -> Self {
+        Self {
+            created_at: queue.created_at,
+            id: queue.id.clone(),
+        }
+    }
+
+    /// Whether a queue with this `created_at` and id is listed after the cursor (newest
+    /// first, then by id), so on the next page.
+    #[must_use]
+    pub fn is_before(&self, created_at: Timestamp, id: &AnnotationQueueId) -> bool {
+        created_at < self.created_at || (created_at == self.created_at && *id > self.id)
+    }
+}
+
+impl TryFrom<&str> for QueueCursor {
+    type Error = Error;
+
+    /// Parses `<created_at millis>:<queue id>`; anything else is `invalid_input`.
+    fn try_from(cursor: &str) -> Result<Self> {
+        let invalid = || Error::invalid_input("invalid annotation queue cursor");
+        let (millis, id) = cursor.split_once(':').ok_or_else(invalid)?;
+        Ok(Self {
+            created_at: Timestamp(millis.parse().map_err(|_| invalid())?),
+            id: AnnotationQueueId::try_from(id).map_err(|_| invalid())?,
+        })
+    }
+}
+
+impl fmt::Display for QueueCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.created_at.as_millis(), self.id)
+    }
+}
+
+/// Keyset cursor of
+/// [`ScoreStore::list_queue_entries`](crate::connector::ScoreStore::list_queue_entries):
+/// the `added_at` and trace id of the last entry of a page. Entries are listed oldest
+/// first, then by trace id, so a queue is worked in the order traces were added. Encoded
+/// as `<added_at millis>:<trace id>`.
+///
+/// ```
+/// use krusta_core::page::EntryCursor;
+/// use krusta_core::time::Timestamp;
+/// use krusta_core::trace::TraceId;
+///
+/// let trace = TraceId::try_from("4bf92f3577b34da6a3ce929d0e0e4736")?;
+/// let cursor = EntryCursor { added_at: Timestamp(42), trace_id: trace };
+/// assert_eq!(cursor.to_string(), "42:4bf92f3577b34da6a3ce929d0e0e4736");
+/// assert_eq!(EntryCursor::try_from("42:4bf92f3577b34da6a3ce929d0e0e4736")?, cursor);
+/// assert!(EntryCursor::try_from("42").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryCursor {
+    /// `added_at` of the last entry of the previous page.
+    pub added_at: Timestamp,
+    /// Trace id of the last entry of the previous page.
+    pub trace_id: TraceId,
+}
+
+impl EntryCursor {
+    /// The cursor that continues after `entry`.
+    #[must_use]
+    pub fn after(entry: &QueueEntry) -> Self {
+        Self {
+            added_at: entry.added_at,
+            trace_id: entry.trace_id.clone(),
+        }
+    }
+
+    /// Whether an entry with this `added_at` and trace id is listed after the cursor
+    /// (oldest first, then by trace id), so on the next page.
+    #[must_use]
+    pub fn is_before(&self, added_at: Timestamp, trace_id: &TraceId) -> bool {
+        added_at > self.added_at || (added_at == self.added_at && *trace_id > self.trace_id)
+    }
+}
+
+impl TryFrom<&str> for EntryCursor {
+    type Error = Error;
+
+    /// Parses `<added_at millis>:<trace id>`; anything else is `invalid_input`.
+    fn try_from(cursor: &str) -> Result<Self> {
+        let invalid = || Error::invalid_input("invalid queue entry cursor");
+        let (millis, trace) = cursor.split_once(':').ok_or_else(invalid)?;
+        Ok(Self {
+            added_at: Timestamp(millis.parse().map_err(|_| invalid())?),
+            trace_id: TraceId::try_from(trace).map_err(|_| invalid())?,
+        })
+    }
+}
+
+impl fmt::Display for EntryCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.added_at.as_millis(), self.trace_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -504,6 +629,34 @@ mod tests {
         assert!(TraceCursor::try_from(format!("t:{}:{id}", i64::MAX).as_str()).is_ok());
         let late = format!("t:{}:{id}", i64::MAX as u64 + 1);
         assert!(TraceCursor::try_from(late.as_str()).is_err());
+    }
+
+    #[test]
+    fn queue_cursor_lists_newest_first_then_by_id() {
+        let id = |s: &str| crate::id::AnnotationQueueId::try_from(s).unwrap();
+        let cursor = QueueCursor {
+            created_at: Timestamp(10),
+            id: id("aq_5"),
+        };
+        assert!(cursor.is_before(Timestamp(9), &id("aq_1")));
+        assert!(cursor.is_before(Timestamp(10), &id("aq_6")));
+        assert!(!cursor.is_before(Timestamp(10), &id("aq_5")));
+        assert!(!cursor.is_before(Timestamp(10), &id("aq_4")));
+        assert!(!cursor.is_before(Timestamp(11), &id("aq_9")));
+    }
+
+    #[test]
+    fn entry_cursor_lists_oldest_first_then_by_trace() {
+        use crate::trace::TraceId;
+        let cursor = EntryCursor {
+            added_at: Timestamp(10),
+            trace_id: TraceId::from_u128(5),
+        };
+        assert!(cursor.is_before(Timestamp(11), &TraceId::from_u128(1)));
+        assert!(cursor.is_before(Timestamp(10), &TraceId::from_u128(6)));
+        assert!(!cursor.is_before(Timestamp(10), &TraceId::from_u128(5)));
+        assert!(!cursor.is_before(Timestamp(10), &TraceId::from_u128(4)));
+        assert!(!cursor.is_before(Timestamp(9), &TraceId::from_u128(9)));
     }
 
     #[test]

@@ -22,9 +22,9 @@ use std::collections::HashSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::check_text;
 #[cfg(doc)]
-use super::{MAX_TEXT_CHARS, ScoreRecord, ScoreSource};
+use super::MAX_TEXT_CHARS;
+use super::{ScoreRecord, ScoreSource, check_text};
 use crate::error::{Error, Result};
 use crate::id::{AnnotationQueueId, ScorerName, TenantId};
 use crate::principal::PrincipalKey;
@@ -395,21 +395,7 @@ impl AddEntriesRequest {
     /// Checks the count (1 to [`MAX_QUEUE_BATCH`]) and that no trace is listed twice (an
     /// entry is keyed by its trace). Every failure is `invalid_input`.
     pub fn validate(&self) -> Result<()> {
-        if !(1..=MAX_QUEUE_BATCH).contains(&self.entries.len()) {
-            return Err(Error::invalid_input(format!(
-                "`entries` holds 1 to {MAX_QUEUE_BATCH} traces"
-            )));
-        }
-        let mut seen = HashSet::new();
-        for entry in &self.entries {
-            if !seen.insert(&entry.trace_id) {
-                return Err(Error::invalid_input(format!(
-                    "trace `{}` is listed twice",
-                    entry.trace_id
-                )));
-            }
-        }
-        Ok(())
+        check_entry_batch(&self.entries)
     }
 }
 
@@ -591,6 +577,65 @@ pub enum AnswerValue {
         /// At most [`MAX_TEXT_CHARS`] characters.
         text: String,
     },
+}
+
+/// The checks of [`ScoreStore::add_to_queue`](crate::connector::ScoreStore::add_to_queue)
+/// that need no store, shared by every backend and [`AddEntriesRequest::validate`]:
+/// 1 to [`MAX_QUEUE_BATCH`] traces, none twice. Every failure is `invalid_input`.
+pub fn check_entry_batch(entries: &[EntryTarget]) -> Result<()> {
+    if !(1..=MAX_QUEUE_BATCH).contains(&entries.len()) {
+        return Err(Error::invalid_input(format!(
+            "`entries` holds 1 to {MAX_QUEUE_BATCH} traces"
+        )));
+    }
+    let mut seen = HashSet::new();
+    for entry in entries {
+        if !seen.insert(&entry.trace_id) {
+            return Err(Error::invalid_input(format!(
+                "trace `{}` is listed twice",
+                entry.trace_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `record` belongs to the review of `trace` in `queue` by `reviewer`: what
+/// [`ScoreStore::submit_review`](crate::connector::ScoreStore::submit_review) replaces.
+pub fn is_review_record(
+    record: &ScoreRecord,
+    queue: &AnnotationQueueId,
+    trace: &TraceId,
+    reviewer: Option<&PrincipalKey>,
+) -> bool {
+    matches!(&record.source, ScoreSource::Annotation { queue_id } if queue_id == queue)
+        && record.target.trace_id() == Some(trace)
+        && record.author.as_ref() == reviewer
+}
+
+/// The checks of [`ScoreStore::submit_review`](crate::connector::ScoreStore::submit_review)
+/// that need no store, shared by every backend: the batch rules of
+/// [`check_score_batch`](super::check_score_batch), and every record part of this review
+/// ([`is_review_record`]). A record of another review is `internal`: the server builds
+/// them, so it is our bug.
+pub fn check_review_batch(
+    tenant: &TenantId,
+    queue: &AnnotationQueueId,
+    trace: &TraceId,
+    reviewer: Option<&PrincipalKey>,
+    scores: &[ScoreRecord],
+) -> Result<()> {
+    super::check_score_batch(tenant, scores)?;
+    match scores
+        .iter()
+        .find(|record| !is_review_record(record, queue, trace, reviewer))
+    {
+        Some(record) => Err(Error::internal(format!(
+            "score `{}` is not part of this review of trace `{trace}` in queue `{queue}`",
+            record.id
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The rules shared by [`CreateQueueRequest::validate`] and
