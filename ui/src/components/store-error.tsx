@@ -12,10 +12,11 @@ const NOUNS = {
     store: "Server::scores",
     list: "/annotation-queues",
   },
+  score: { singular: "score", plural: "score stats", store: "Server::scores", list: "/scorers" },
 } as const;
 
 /**
- * The error of a dataset, experiment or annotation queue request. A server without the store, a caller who
+ * The error of a dataset, experiment, annotation queue or score request. A server without the store, a caller who
  * is not the tenant owner and a record that does not exist get a plain explanation
  * instead of an error box.
  */

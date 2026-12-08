@@ -2,6 +2,7 @@ import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirec
 import { studioConfig } from "./api/client";
 import { datasetSearch } from "./lib/dataset-search";
 import { compareSearch, experimentsSearch } from "./lib/experiments";
+import { scorersSearch } from "./lib/scorer-stats";
 import { Layout } from "./routes/layout";
 
 // Pages load on first visit (or on hover, with intent preloading) to keep the first
@@ -11,6 +12,7 @@ const ExperimentComparePage = lazyRouteComponent(() => import("./routes/experime
 const ExperimentPage = lazyRouteComponent(() => import("./routes/experiment"), "ExperimentPage");
 const ExperimentsPage = lazyRouteComponent(() => import("./routes/experiments"), "ExperimentsPage");
 const QueuePage = lazyRouteComponent(() => import("./routes/queue"), "QueuePage");
+const ScorersPage = lazyRouteComponent(() => import("./routes/scorers"), "ScorersPage");
 const QueuesPage = lazyRouteComponent(() => import("./routes/queues"), "QueuesPage");
 const DatasetPage = lazyRouteComponent(() => import("./routes/dataset"), "DatasetPage");
 const DatasetsPage = lazyRouteComponent(() => import("./routes/datasets"), "DatasetsPage");
@@ -93,6 +95,13 @@ const experimentRoute = createRoute({
   component: ExperimentPage,
 });
 
+const scorersRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/scorers",
+  validateSearch: scorersSearch,
+  component: ScorersPage,
+});
+
 const queuesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/annotation-queues", component: QueuesPage });
 
 const queueRoute = createRoute({
@@ -119,6 +128,7 @@ const routeTree = rootRoute.addChildren([
   experimentsRoute,
   experimentCompareRoute,
   experimentRoute,
+  scorersRoute,
   queuesRoute,
   queueRoute,
   settingsRoute,

@@ -468,3 +468,39 @@ export interface ReviewAnswer {
     | { type: "text"; text: string };
   comment?: string;
 }
+
+/** Who produces a scorer's scores; a newer server may send a kind not listed here. */
+export type ScorerKind = "code" | "judge" | "human" | "unknown";
+
+/** Static facts about a registered scorer (`ScorerInfo.schema.json`). */
+export interface ScorerInfo {
+  name: string;
+  kind: ScorerKind;
+  direction: ScoreDirection;
+  description: string;
+}
+
+/** A source kind to filter scores by (`ScoreSourceKind`). */
+export type ScoreSourceKind = "experiment" | "online" | "feedback" | "annotation";
+
+/** The body of `POST /v1/scores/stats` (`ScoreAggregateQuery.schema.json`, RFC 0013). */
+export interface ScoreAggregateQuery {
+  filter: { from: number; to: number; source?: ScoreSourceKind; scorer?: string };
+  group_by: ({ type: "scorer" } | { type: "source" } | { type: "label" } | { type: "author" })[];
+  measures: ({ type: "count" } | { type: "value"; agg: { type: "avg" | "min" | "max" | "sum" } })[];
+  bucket_ms?: number;
+  limit?: number;
+}
+
+/** One group in one bucket of an aggregation (`AggregateRow`). */
+interface AggregateRow {
+  bucket_start_ms?: number | null;
+  group: (string | number | boolean | null)[];
+  values: (number | null)[];
+}
+
+/** The answer to an aggregation (`AggregateResult.schema.json`). */
+export interface AggregateResult {
+  rows: AggregateRow[];
+  truncated?: boolean;
+}

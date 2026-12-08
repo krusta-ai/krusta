@@ -26,6 +26,9 @@ export default defineConfig(({ command, mode }) => ({
   },
   test: {
     environment: "node",
+    // A zone west of UTC, so a date formatted in local time instead of UTC fails a test
+    // on CI runners too (they run in UTC).
+    env: { TZ: "America/Los_Angeles" },
     include: ["src/**/*.test.ts"],
   },
 }));

@@ -1,5 +1,5 @@
 import { Link, Outlet, useMatchRoute } from "@tanstack/react-router";
-import { Activity, Bot, ClipboardCheck, Database, FlaskConical, MessageSquare, Settings, ShieldCheck, type LucideIcon } from "lucide-react";
+import { Activity, Bot, ClipboardCheck, Database, FlaskConical, Gauge, MessageSquare, Settings, ShieldCheck, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { ApiError, getServer } from "@/api/client";
 import { useHealth, useSuspendedRuns } from "@/api/queries";
@@ -15,7 +15,7 @@ function NavLink({
   exact = false,
   forceActive = false,
 }: {
-  to: "/agents" | "/playground" | "/traces" | "/approvals" | "/datasets" | "/experiments" | "/annotation-queues" | "/settings";
+  to: "/agents" | "/playground" | "/traces" | "/approvals" | "/datasets" | "/experiments" | "/scorers" | "/annotation-queues" | "/settings";
   icon: LucideIcon;
   children: ReactNode;
   badge?: number | undefined;
@@ -121,6 +121,9 @@ export function Layout() {
         </NavLink>
         <NavLink to="/experiments" icon={FlaskConical}>
           Experiments
+        </NavLink>
+        <NavLink to="/scorers" icon={Gauge}>
+          Scorers
         </NavLink>
         <NavLink to="/annotation-queues" icon={ClipboardCheck}>
           Annotation queues
