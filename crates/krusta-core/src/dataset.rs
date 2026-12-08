@@ -1061,27 +1061,39 @@ impl ItemFilter {
         let Some(text) = &self.text else {
             return true;
         };
-        let needle = text.to_ascii_lowercase();
-        contains_text(&item.input, &needle)
+        let needle = text.as_str();
+        contains_text(&item.input, needle)
             || item
                 .ground_truth
                 .as_ref()
-                .is_some_and(|value| contains_text(value, &needle))
+                .is_some_and(|value| contains_text(value, needle))
             || item
                 .metadata
                 .values()
-                .any(|value| contains_text(value, &needle))
+                .any(|value| contains_text(value, needle))
     }
 }
 
-/// Whether a string value inside `value` contains `needle` (already lowercase ASCII).
+/// Whether a string value inside `value` contains `needle`, ignoring ASCII case.
 fn contains_text(value: &Value, needle: &str) -> bool {
     match value {
-        Value::String(text) => text.to_ascii_lowercase().contains(needle),
+        Value::String(text) => contains_ignore_ascii_case(text, needle),
         Value::Array(values) => values.iter().any(|value| contains_text(value, needle)),
         Value::Object(map) => map.values().any(|value| contains_text(value, needle)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
+}
+
+/// Whether `haystack` contains `needle`, ignoring ASCII case, without allocating. Byte
+/// windows are safe for UTF-8: ASCII folding never changes a byte of a multibyte
+/// character, and a match of a whole UTF-8 `needle` always starts on a character.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// One version of a dataset.
@@ -2105,5 +2117,19 @@ mod tests {
         assert_eq!(err.message(), "upsert[3]: cannot measure the item");
         let source = std::error::Error::source(&err).unwrap();
         assert_eq!(source.to_string(), "internal: cannot measure the item");
+    }
+
+    #[test]
+    fn text_search_ignores_ascii_case_only() {
+        assert!(contains_ignore_ascii_case("Reset the WINDOW", "window"));
+        assert!(contains_ignore_ascii_case("window", "WiNdOw"));
+        assert!(contains_ignore_ascii_case("anything", ""));
+        assert!(!contains_ignore_ascii_case("win", "window"));
+        // Non-ASCII letters match only literally, as before.
+        assert!(contains_ignore_ascii_case("Café crème", "CAFé"));
+        assert!(!contains_ignore_ascii_case("Café", "CAFÉ"));
+        assert!(!contains_ignore_ascii_case("école", "École"));
+        // `ä` and `Ä` differ in one byte that is not an ASCII letter.
+        assert!(!contains_ignore_ascii_case("bär", "BÄR"));
     }
 }
