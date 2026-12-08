@@ -5,8 +5,8 @@ const MAX_REQUESTS = 10;
 
 /**
  * Up to `limit` items, starting at `cursor`. Follows `next_cursor` until it has `limit`
- * items; a page after a full one can be empty (RFC 0006, "Listing pages"). Follows `next_cursor` until it has `limit` items, the list ends,
- * or `maxRequests` requests were made. The result's `next_cursor` continues after the
+ * items, the list ends, or `maxRequests` requests were made; a page after a full one can
+ * be empty (RFC 0006, "Listing pages"). The result's `next_cursor` continues after the
  * last item returned, and is absent only when the list ended.
  */
 export async function fillPage<T>(
