@@ -8,6 +8,8 @@ import { apiPath, chooseServer, linkServer, parseConfig, tokenKey, type StudioCo
 import { SseParser } from "../lib/sse";
 import type {
   AgentInfo,
+  AnnotationQueue,
+  CreateQueueRequest,
   CreateRunRequest,
   Dataset,
   DatasetItem,
@@ -18,6 +20,9 @@ import type {
   ItemWrite,
   NewDataset,
   Page,
+  QueueEntry,
+  ReviewAnswer,
+  ReviewStatus,
   Run,
   RunInfo,
   RunStatus,
@@ -307,6 +312,71 @@ export function compareExperiments(
   signal?: AbortSignal,
 ): Promise<ExperimentComparison> {
   return sendJson("POST", "/experiments/compare", request, signal);
+}
+
+/** `GET /v1/annotation-queues`. */
+export function listQueues(
+  params: { limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<AnnotationQueue>> {
+  return getJson(`/annotation-queues${query(params)}`, signal);
+}
+
+/** `POST /v1/annotation-queues`. */
+export function createQueue(request: CreateQueueRequest): Promise<AnnotationQueue> {
+  return sendJson("POST", "/annotation-queues", request);
+}
+
+/** `GET /v1/annotation-queues/{queue_id}`. */
+export function getQueue(queueId: string, signal?: AbortSignal): Promise<AnnotationQueue> {
+  return getJson(`/annotation-queues/${encodeURIComponent(queueId)}`, signal);
+}
+
+/** `DELETE /v1/annotation-queues/{queue_id}`: the queue and its entries (scores stay). */
+export async function deleteQueue(queueId: string): Promise<void> {
+  await send(`/annotation-queues/${encodeURIComponent(queueId)}`, { method: "DELETE", headers: headers() });
+}
+
+/** `GET /v1/annotation-queues/{queue_id}/entries`, optionally of one status. */
+export function listQueueEntries(
+  queueId: string,
+  params: { status?: ReviewStatus | undefined; limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<QueueEntry>> {
+  return getJson(`/annotation-queues/${encodeURIComponent(queueId)}/entries${query(params)}`, signal);
+}
+
+/** `POST /v1/annotation-queues/{queue_id}/entries`: adds traces to review (204). */
+export async function addQueueEntries(
+  queueId: string,
+  entries: { trace_id: string; span_id?: string }[],
+): Promise<void> {
+  await send(`/annotation-queues/${encodeURIComponent(queueId)}/entries`, {
+    method: "POST",
+    headers: headers({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ entries }),
+  });
+}
+
+/** `PUT .../entries/{trace_id}/assignee`: assigns the entry, or clears it with `null` (204). */
+export async function assignQueueEntry(queueId: string, traceId: string, assignedTo: string | null): Promise<void> {
+  await send(
+    `/annotation-queues/${encodeURIComponent(queueId)}/entries/${encodeURIComponent(traceId)}/assignee`,
+    {
+      method: "PUT",
+      headers: headers({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ assigned_to: assignedTo }),
+    },
+  );
+}
+
+/** `POST .../entries/{trace_id}/review`: writes the answers as scores, marks it reviewed. */
+export function reviewQueueEntry(queueId: string, traceId: string, answers: ReviewAnswer[]): Promise<QueueEntry> {
+  return sendJson(
+    "POST",
+    `/annotation-queues/${encodeURIComponent(queueId)}/entries/${encodeURIComponent(traceId)}/review`,
+    { answers },
+  );
 }
 
 /** `GET /v1/runs`, newest first: runs live in the server process (for example suspended). */

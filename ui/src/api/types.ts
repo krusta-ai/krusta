@@ -406,3 +406,65 @@ export interface ExperimentComparison {
   /** One page of items; each has one result per experiment, `null` where it has none. */
   items: { items: { item_id: string; results: (ItemResult | null)[] }[]; next_cursor?: string | null };
 }
+
+/** The kind of answer a rubric field takes (`RubricKind`); `type` may be newer. */
+type RubricKind =
+  | { type: "boolean" }
+  | { type: "scale"; min: number; max: number }
+  | { type: "label"; options: string[] }
+  | { type: "text" }
+  | { type: string };
+
+/** One question of an annotation queue's rubric; its answers are scores named `name`. */
+export interface RubricField {
+  name: string;
+  kind: RubricKind;
+  description?: string | null;
+  /** Default: higher is better. */
+  direction?: ScoreDirection | null;
+  required?: boolean;
+}
+
+/** A queue of traces for people to review with a rubric (`AnnotationQueue.schema.json`). */
+export interface AnnotationQueue {
+  tenant_id: string;
+  id: string;
+  name: string;
+  description?: string | null;
+  rubric: RubricField[];
+  created_at: number;
+}
+
+/** Body of `POST /v1/annotation-queues` (`CreateQueueRequest.schema.json`). */
+export interface CreateQueueRequest {
+  name: string;
+  description?: string;
+  rubric: RubricField[];
+}
+
+/** A review status; a newer server may send another name. */
+export type ReviewStatus = "needs_review" | "reviewed";
+
+/** A trace in an annotation queue (`QueueEntry.schema.json`). */
+export interface QueueEntry {
+  queue_id: string;
+  trace_id: string;
+  span_id?: string | null;
+  status: ReviewStatus;
+  /** `user:<id>` or `service_account:<id>`. */
+  assigned_to?: string | null;
+  reviewed_by?: string | null;
+  reviewed_at?: number | null;
+  added_at: number;
+}
+
+/** One answer of a review (`ReviewAnswer`). */
+export interface ReviewAnswer {
+  field: string;
+  value:
+    | { type: "boolean"; value: boolean }
+    | { type: "scale"; value: number }
+    | { type: "label"; label: string }
+    | { type: "text"; text: string };
+  comment?: string;
+}

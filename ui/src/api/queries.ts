@@ -14,6 +14,9 @@ export const DATASETS_KEY = ["datasets"] as const;
 /** Query key prefix of every experiment query. */
 export const EXPERIMENTS_KEY = ["experiments"] as const;
 
+/** Query key prefix of every annotation queue query. */
+export const QUEUES_KEY = ["annotation-queues"] as const;
+
 /** Query key of the shared "runs waiting for a decision" list. */
 const SUSPENDED_RUNS_KEY = ["runs", "suspended"] as const;
 

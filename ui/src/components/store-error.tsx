@@ -6,6 +6,7 @@ import { storeProblem } from "@/lib/store-problem";
 const NOUNS = {
   dataset: { plural: "datasets", store: "Server::datasets", list: "/datasets" },
   experiment: { plural: "experiments", store: "Server::experiments", list: "/experiments" },
+  queue: { plural: "annotation queues", store: "Server::scores", list: "/annotation-queues" },
 } as const;
 
 /**
@@ -31,7 +32,7 @@ export function StoreError({ error, noun }: { error: unknown; noun: keyof typeof
       );
     case "not_found":
       return (
-        <EmptyState title={`This ${noun} does not exist.`}>
+        <EmptyState title={`This ${noun === "queue" ? "annotation queue" : noun} does not exist.`}>
           It may have been deleted.{" "}
           <Link to={list} className="text-ember-soft hover:text-[#ffb380]">
             Back to {plural}
