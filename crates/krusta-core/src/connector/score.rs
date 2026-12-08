@@ -2,9 +2,11 @@ use async_trait::async_trait;
 
 use crate::error::{Error, Result};
 use crate::feedback::{
-    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreFilter, ScoreRecord,
+    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreAggregateQuery, ScoreFilter,
+    ScoreRecord,
 };
 use crate::id::{AnnotationQueueId, DatasetItemId, ExperimentId, ScoreId, TenantId};
+use crate::observe::AggregateResult;
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
 use crate::time::Timestamp;
@@ -30,6 +32,15 @@ use crate::trace::TraceId;
 ///   [`ScoreFilter::validate`]). Cursors are [`ScoreCursor`](crate::page::ScoreCursor)s,
 ///   survive writes between two pages, and a malformed one is `invalid_input`.
 /// - Deletes are idempotent: deleting what is absent is `Ok`.
+/// - `score_stats` (provided: `unsupported`) aggregates the records of the tenant that
+///   [`ScoreFilter::matches`] in `query.filter()` (its `from` and `to` are always set),
+///   as RFC 0013's `TraceStore::aggregate` does spans: one group per distinct tuple of
+///   [`ScoreDimension`](crate::feedback::ScoreDimension) values (`null` when a record has
+///   none), the top `limit` groups over the whole range by the first measure (highest
+///   first, `null` last), `truncated` when more existed, then split into buckets of
+///   `bucket_ms` aligned at multiples of it on `created_at`; rows by bucket, then by the
+///   first measure. `Count` counts records; `Value` combines `score.value`, percentiles
+///   by nearest rank. Ties between groups may be ordered differently by each backend.
 ///
 /// **Annotation queues** (provided: `unsupported`; a backend implements all or none):
 ///
@@ -106,6 +117,19 @@ pub trait ScoreStore: Send + Sync {
     async fn prune_scores(&self, before: Timestamp, limit: u32) -> Result<u64> {
         let _ = (before, limit);
         Err(Error::unsupported("this score store cannot prune"))
+    }
+
+    /// RFC 0013's aggregation over the scores of `tenant` that `query` picks, with its
+    /// rules (see the contract above). The default answers `unsupported`.
+    async fn score_stats(
+        &self,
+        tenant: &TenantId,
+        query: &ScoreAggregateQuery,
+    ) -> Result<AggregateResult> {
+        let _ = (tenant, query);
+        Err(Error::unsupported(
+            "this score store cannot aggregate scores",
+        ))
     }
 
     /// Inserts or replaces (by id) `queue`, in its tenant. The default answers
@@ -308,5 +332,22 @@ mod tests {
                 .code(),
         ];
         assert!(codes.iter().all(|code| *code == ErrorCode::Unsupported));
+    }
+
+    #[tokio::test]
+    async fn score_stats_are_unsupported_by_default() {
+        let store: Arc<dyn ScoreStore> = Arc::new(Plain);
+        let filter = ScoreFilter {
+            from: Some(Timestamp(0)),
+            to: Some(Timestamp(1)),
+            ..ScoreFilter::default()
+        };
+        let query =
+            ScoreAggregateQuery::new(filter, vec![crate::feedback::ScoreMeasure::Count]).unwrap();
+        let err = store
+            .score_stats(&TenantId::local(), &query)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unsupported);
     }
 }

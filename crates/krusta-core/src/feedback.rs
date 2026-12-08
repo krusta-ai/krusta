@@ -21,6 +21,7 @@
 //! ```
 
 mod queue;
+mod stats;
 
 pub use queue::{
     AddEntriesRequest, AnnotationQueue, AnswerValue, AssignRequest, CreateQueueRequest,
@@ -32,6 +33,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+pub use stats::{MAX_SCORE_AGGREGATE_RANGE_MS, ScoreAggregateQuery, ScoreDimension, ScoreMeasure};
 
 use crate::error::{Error, Result};
 use crate::id::{
