@@ -15,7 +15,6 @@ use krusta_core::experiment::{
 use krusta_core::id::{DatasetId, ExperimentId};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::{Error, ErrorCode, Result};
-use reqwest::header::ACCEPT;
 use reqwest::{Method, Response};
 
 use crate::stream::{Connecting, Events, Feed, Frame};
@@ -42,6 +41,10 @@ impl Client {
     /// [`Client::stream_experiment_events`]. An unknown agent or scorer is
     /// `invalid_input`; a tenant or server already running its limit of experiments is
     /// `rate_limited`.
+    ///
+    /// The call is not retried (`POST` is not idempotent): when it times out, the
+    /// experiment may be running on the server without its id; list the dataset's
+    /// experiments to find it.
     pub async fn start_experiment(&self, request: &CreateExperimentRequest) -> Result<Experiment> {
         let builder = self.request(Method::POST, "/v1/experiments").json(request);
         self.json(self.send(builder).await?).await
@@ -84,7 +87,7 @@ impl Client {
     }
 
     /// `POST /v1/experiments/compare`: compares experiments on the same dataset with a
-    /// baseline, per scorer and per item.
+    /// baseline, per scorer and per item. An unknown experiment is `not_found`.
     pub async fn compare_experiments(
         &self,
         request: &CompareExperimentsRequest,
@@ -116,19 +119,15 @@ impl Client {
         id: &ExperimentId,
         after: Option<u64>,
     ) -> Result<Response> {
-        let mut builder = self
-            .untimed_request(Method::GET, &format!("/v1/experiments/{id}/events"))
-            .header(ACCEPT, "text/event-stream");
-        if let Some(seq) = after {
-            builder = builder.header("last-event-id", seq.to_string());
-        }
-        self.send_stream(builder).await
+        self.open_sse(&format!("/v1/experiments/{id}/events"), after)
+            .await
     }
 }
 
 /// The results of one experiment as they are stored, as a [`Stream`] of
 /// [`ExperimentEvent`]s: `item_completed` in `seq` order, then `experiment_finished`,
-/// after which the stream ends.
+/// after which the stream ends. Events a newer server adds come as
+/// [`ExperimentEvent::Unknown`], and the stream goes on.
 ///
 /// Built by [`Client::stream_experiment_events`]. When the connection drops before the
 /// end, the stream reconnects with `Last-Event-ID` set to the `seq` of the last result it

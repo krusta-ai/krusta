@@ -29,6 +29,8 @@ use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::{ErrorCode, Result};
 use krusta_server::axum::http::HeaderMap;
+use krusta_server::axum::http::StatusCode;
+use krusta_server::axum::response::IntoResponse;
 use krusta_server::axum::response::sse::{Event, Sse};
 use krusta_server::axum::routing::get;
 use krusta_server::{Server, SimpleAuth, axum};
@@ -289,26 +291,29 @@ fn finished_frame() -> Event {
     Event::default().data(serde_json::to_string(&event).unwrap())
 }
 
-#[tokio::test]
-async fn a_dropped_experiment_stream_resumes_after_its_last_result() {
-    // The first connection sends result 1 and closes; a reconnection replays everything
-    // stored, which the stream must not yield twice.
+/// A server whose experiment stream sends `first` and closes; a reconnection answers
+/// what `then` makes of its `Last-Event-ID`. Returns its client (quick to reconnect)
+/// and the `Last-Event-ID` of each connection.
+async fn flaky_server(
+    first: Vec<Event>,
+    then: fn(Option<String>) -> axum::response::Response,
+) -> (Client, Arc<Mutex<Vec<Option<String>>>>) {
     let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
     let recorded = Arc::clone(&seen);
     let events = move |headers: HeaderMap| {
         let recorded = Arc::clone(&recorded);
+        let first = first.clone();
         async move {
             let last = headers
                 .get("last-event-id")
                 .map(|v| v.to_str().unwrap().to_owned());
-            let first = last.is_none();
-            recorded.lock().unwrap().push(last);
-            let frames = if first {
-                vec![result_frame(1)]
+            let reconnect = !recorded.lock().unwrap().is_empty();
+            recorded.lock().unwrap().push(last.clone());
+            if reconnect {
+                then(last)
             } else {
-                vec![result_frame(1), result_frame(2), finished_frame()]
-            };
-            Sse::new(stream::iter(frames.into_iter().map(Ok::<_, Infallible>)))
+                Sse::new(stream::iter(first.into_iter().map(Ok::<_, Infallible>))).into_response()
+            }
         }
     };
     let router = axum::Router::new().route("/v1/experiments/{id}/events", get(events));
@@ -318,17 +323,53 @@ async fn a_dropped_experiment_stream_resumes_after_its_last_result() {
     let client = Client::new(&format!("http://{addr}"))
         .unwrap()
         .with_reconnect(ReconnectPolicy::default().initial_backoff(Duration::from_millis(10)));
+    (client, seen)
+}
 
+/// Every item of the stream of `exp_1`, to its end.
+async fn drain(client: &Client) -> Vec<krusta_core::Result<ExperimentEvent>> {
     let id = ExperimentId::try_from("exp_1").unwrap();
-    let mut stream = client.stream_experiment_events(&id, None).await.unwrap();
-    let mut events = Vec::new();
-    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+    let stream = client.stream_experiment_events(&id, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), stream.collect())
         .await
         .unwrap()
-    {
-        events.push(event.unwrap());
-    }
+}
+
+#[tokio::test]
+async fn a_dropped_experiment_stream_resumes_after_its_last_result() {
+    // The first connection sends result 1 and an event of a newer server, then closes;
+    // a reconnection replays everything stored, which the stream must not yield twice.
+    let newer = Event::default().data(r#"{"type":"something_new"}"#);
+    let (client, seen) = flaky_server(vec![result_frame(1), newer], |_| {
+        let frames = [result_frame(1), result_frame(2), finished_frame()];
+        Sse::new(stream::iter(frames.into_iter().map(Ok::<_, Infallible>))).into_response()
+    })
+    .await;
+    let events: Vec<ExperimentEvent> = drain(&client)
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
     assert_eq!(outline(&events), (vec![1, 2], true));
-    assert_eq!(stream.last_seq(), Some(2));
+    assert_eq!(events[1], ExperimentEvent::Unknown);
+    // The newer event did not move the resume point.
     assert_eq!(*seen.lock().unwrap(), [None, Some("1".to_owned())]);
+}
+
+#[tokio::test]
+async fn a_stream_of_a_deleted_experiment_ends_with_not_found() {
+    let (client, _) = flaky_server(vec![result_frame(1)], |_| {
+        let body =
+            json!({"error": {"code": "not_found", "message": "experiment `exp_1` not found"}});
+        (StatusCode::NOT_FOUND, axum::Json(body)).into_response()
+    })
+    .await;
+    let mut items = drain(&client).await.into_iter();
+    assert!(matches!(
+        items.next(),
+        Some(Ok(ExperimentEvent::ItemCompleted { .. }))
+    ));
+    let err = items.next().unwrap().unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+    assert!(items.next().is_none());
 }

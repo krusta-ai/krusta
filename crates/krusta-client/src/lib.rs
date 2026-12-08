@@ -361,8 +361,8 @@ impl Client {
     }
 
     /// Replaces the limit for the size of one event of an event stream (default
-    /// [`DEFAULT_MAX_EVENT_BYTES`]). A larger event ends the [`RunStream`] with a
-    /// `backend` error, without reconnecting; the events before it are still yielded.
+    /// [`DEFAULT_MAX_EVENT_BYTES`]). A larger event ends the event stream ([`RunStream`],
+    /// [`ExperimentStream`]) with a `backend` error, without reconnecting; the events before it are still yielded.
     ///
     /// The limit is approximate: it counts the event's data together with its field names
     /// (`data:`) and the newlines between its lines, so the largest data it lets through
@@ -397,7 +397,8 @@ impl Client {
     }
 
     /// A request with no total limit, for event streams (their idle limit is applied by
-    /// [`Client::send_stream`] and [`RunStream`]).
+    /// [`Client::send_stream`] and the streams themselves, [`RunStream`] and
+    /// [`ExperimentStream`]).
     pub(crate) fn untimed_request(&self, method: Method, path: &str) -> RequestBuilder {
         let url = format!("{}{path}", self.base.as_str().trim_end_matches('/'));
         let builder = self.http.request(method, url);
@@ -522,8 +523,14 @@ impl Client {
     }
 
     pub(crate) async fn open_events(&self, run_id: &RunId, after: Option<u64>) -> Result<Response> {
+        self.open_sse(&format!("/v1/runs/{run_id}/events"), after)
+            .await
+    }
+
+    /// Opens the event stream at `path`, after `after` (a `seq`) when given.
+    pub(crate) async fn open_sse(&self, path: &str, after: Option<u64>) -> Result<Response> {
         let mut builder = self
-            .untimed_request(Method::GET, &format!("/v1/runs/{run_id}/events"))
+            .untimed_request(Method::GET, path)
             .header(ACCEPT, "text/event-stream");
         if let Some(seq) = after {
             builder = builder.header("last-event-id", seq.to_string());
