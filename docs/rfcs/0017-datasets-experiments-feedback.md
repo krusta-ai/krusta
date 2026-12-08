@@ -1227,7 +1227,34 @@ pub struct QueueEntry {
 pub enum ReviewStatus { NeedsReview, Reviewed, #[serde(other)] Unknown }
 ```
 
-`add_to_queue` takes at most 1000 `(trace_id, span_id)` pairs; the store sets
+The routes take these bodies (wire types, `deny_unknown_fields`):
+
+```rust
+/// `POST /annotation-queues`; the server sets the tenant, id and `created_at`.
+pub struct CreateQueueRequest { pub name: String, pub description: Option<String>, pub rubric: Vec<RubricField> }
+/// `POST /annotation-queues/{id}/entries`: 1 to 1000 traces, each at most once.
+pub struct AddEntriesRequest { pub entries: Vec<EntryTarget> }
+pub struct EntryTarget { pub trace_id: TraceId, pub span_id: Option<SpanId> }
+/// `PUT .../entries/{trace}/assignee`; `null` clears it.
+pub struct AssignRequest { pub assigned_to: Option<PrincipalKey> }
+/// `POST .../entries/{trace}/review`: at most one answer per rubric field.
+pub struct ReviewRequest { pub answers: Vec<ReviewAnswer> }
+pub struct ReviewAnswer { pub field: ScorerName, pub value: AnswerValue, pub comment: Option<String> }
+/// Request-only: no fallback.
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AnswerValue { Boolean { value: bool }, Scale { value: f64 }, Label { label: String }, Text { text: String } }
+```
+
+A queue name is 1 to 200 characters, a description at most `MAX_TEXT_CHARS`, and a
+rubric 1 to 50 fields with distinct names; `CreateQueueRequest::validate` and
+`AnnotationQueue::validate` check it, with `RubricField::validate` for each field (a
+known direction and kind, the scale and label rules below). `ReviewRequest::check(&queue)`
+checks the answers. An answer's `comment` is the reviewer's note; a `Text` answer's
+text is the note, so it takes no `comment`. An entry is keyed by its trace: a trace is
+in a queue at most once, about the whole trace or one span. Deleting a queue deletes its
+entries and keeps the scores its reviews wrote, which are about traces.
+
+`add_to_queue` takes at most 1000 `EntryTarget`s; the store sets
 `status: needs_review` and `added_at`, and leaves a trace already in the queue as it is.
 `assign` sets `assigned_to` (or clears it). Submitting a review for an entry already
 `Reviewed` first deletes that reviewer's earlier records for the entry (so a field left
@@ -1668,14 +1695,16 @@ pub trait ScoreStore: Send + Sync {
     async fn put_queue(&self, queue: &AnnotationQueue) -> Result<()>;
     async fn get_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<Option<AnnotationQueue>>;
     async fn list_queues(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AnnotationQueue>>;
+    /// Deletes the queue and its entries, not its scores. Idempotent.
     async fn delete_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<()>;
     /// Adds 1 to 1000 traces as `needs_review`; a trace already in the queue is left as
     /// it is.
     async fn add_to_queue(&self, tenant: &TenantId, queue: &AnnotationQueueId,
-        traces: &[(TraceId, Option<SpanId>)]) -> Result<()>;
+        traces: &[EntryTarget]) -> Result<()>;
     /// Sets or clears who should review an entry. `not_found` when it is not queued.
     async fn assign(&self, tenant: &TenantId, queue: &AnnotationQueueId, trace: &TraceId,
         to: Option<&PrincipalKey>) -> Result<()>;
+    /// Oldest `added_at` first, then by trace id. `not_found` for an absent queue.
     async fn list_queue_entries(&self, tenant: &TenantId, queue: &AnnotationQueueId,
         status: Option<ReviewStatus>, page: &PageRequest) -> Result<Page<QueueEntry>>;
     /// In one atomic step: deletes the `Annotation` records of this queue, `reviewer`

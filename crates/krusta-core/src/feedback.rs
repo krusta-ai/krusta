@@ -20,6 +20,13 @@
 //! # Ok::<(), krusta_core::Error>(())
 //! ```
 
+mod queue;
+
+pub use queue::{
+    AddEntriesRequest, AnnotationQueue, AnswerValue, AssignRequest, CreateQueueRequest,
+    EntryTarget, MAX_LABEL_OPTIONS, MAX_QUEUE_BATCH, MAX_QUEUE_NAME_CHARS, MAX_RUBRIC_FIELDS,
+    QueueEntry, ReviewAnswer, ReviewRequest, ReviewStatus, RubricField, RubricKind,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

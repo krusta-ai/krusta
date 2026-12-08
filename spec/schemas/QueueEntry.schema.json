@@ -1,0 +1,133 @@
+{
+  "$defs": {
+    "AnnotationQueueId": {
+      "description": "Identifier of a annotation queue.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "PrincipalKey": {
+      "anyOf": [
+        {
+          "maxLength": 261,
+          "pattern": "^user:[^\\x00-\\x1f\\x7f-\\x9f]+$"
+        },
+        {
+          "maxLength": 144,
+          "pattern": "^service_account:[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$"
+        }
+      ],
+      "description": "The subject of a principal: `user:<id>` or `service_account:<id>`.",
+      "type": "string"
+    },
+    "ReviewStatus": {
+      "description": "Whether an entry was reviewed.",
+      "oneOf": [
+        {
+          "const": "needs_review",
+          "description": "Waiting for a review.",
+          "type": "string"
+        },
+        {
+          "const": "reviewed",
+          "description": "Reviewed at least once.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A status added by a newer version; such an entry cannot be reviewed.",
+          "type": "string"
+        }
+      ]
+    },
+    "SpanId": {
+      "description": "OpenTelemetry span id: 16 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/QueueEntry.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A trace waiting for, or done with, review.",
+  "properties": {
+    "added_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "When the trace was added."
+    },
+    "assigned_to": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PrincipalKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Who should review it."
+    },
+    "queue_id": {
+      "$ref": "#/$defs/AnnotationQueueId",
+      "description": "The queue."
+    },
+    "reviewed_at": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "When it was reviewed last."
+    },
+    "reviewed_by": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PrincipalKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Who reviewed it last; `None` before a review, or for a review with authentication\noff."
+    },
+    "span_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SpanId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "One span of it, when the review is about that span."
+    },
+    "status": {
+      "$ref": "#/$defs/ReviewStatus",
+      "description": "Whether it was reviewed."
+    },
+    "trace_id": {
+      "$ref": "#/$defs/TraceId",
+      "description": "The trace to review."
+    }
+  },
+  "required": [
+    "queue_id",
+    "trace_id",
+    "status",
+    "added_at"
+  ],
+  "title": "QueueEntry",
+  "type": "object"
+}

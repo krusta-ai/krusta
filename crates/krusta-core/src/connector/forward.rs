@@ -30,12 +30,14 @@ use crate::experiment::{
     Experiment, ExperimentClaimOutcome, ExperimentComparison, ExperimentError, ExperimentStatus,
     ExperimentSummary, ItemResult, PurgedResults,
 };
-use crate::feedback::{ScoreFilter, ScoreRecord};
+use crate::feedback::{
+    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreFilter, ScoreRecord,
+};
+use crate::id::{AnnotationQueueId, ExperimentId, ScoreId};
 use crate::id::{
     DatasetId, DatasetItemId, DatasetName, JobId, LeaseName, ResourceId, RunId, SandboxId,
     TenantId, ThreadId, WorkerId,
 };
-use crate::id::{ExperimentId, ScoreId};
 use crate::journal::StepRecord;
 use crate::message::{BlobKey, Message};
 use crate::observe::{AggregateQuery, AggregateResult, ObserveEvent, SpanFilter, TraceFilter};
@@ -567,6 +569,62 @@ macro_rules! forward {
             }
             async fn prune_scores(&self, before: Timestamp, limit: u32) -> Result<u64> {
                 (**self).prune_scores(before, limit).await
+            }
+            async fn put_queue(&self, queue: &AnnotationQueue) -> Result<()> {
+                (**self).put_queue(queue).await
+            }
+            async fn get_queue(
+                &self,
+                tenant: &TenantId,
+                id: &AnnotationQueueId,
+            ) -> Result<Option<AnnotationQueue>> {
+                (**self).get_queue(tenant, id).await
+            }
+            async fn list_queues(
+                &self,
+                tenant: &TenantId,
+                page: &PageRequest,
+            ) -> Result<Page<AnnotationQueue>> {
+                (**self).list_queues(tenant, page).await
+            }
+            async fn delete_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<()> {
+                (**self).delete_queue(tenant, id).await
+            }
+            async fn add_to_queue(
+                &self,
+                tenant: &TenantId,
+                queue: &AnnotationQueueId,
+                traces: &[EntryTarget],
+            ) -> Result<()> {
+                (**self).add_to_queue(tenant, queue, traces).await
+            }
+            async fn assign(
+                &self,
+                tenant: &TenantId,
+                queue: &AnnotationQueueId,
+                trace: &TraceId,
+                to: Option<&PrincipalKey>,
+            ) -> Result<()> {
+                (**self).assign(tenant, queue, trace, to).await
+            }
+            async fn list_queue_entries(
+                &self,
+                tenant: &TenantId,
+                queue: &AnnotationQueueId,
+                status: Option<ReviewStatus>,
+                page: &PageRequest,
+            ) -> Result<Page<QueueEntry>> {
+                (**self).list_queue_entries(tenant, queue, status, page).await
+            }
+            async fn submit_review(
+                &self,
+                tenant: &TenantId,
+                queue: &AnnotationQueueId,
+                trace: &TraceId,
+                reviewer: Option<&PrincipalKey>,
+                scores: &[ScoreRecord],
+            ) -> Result<()> {
+                (**self).submit_review(tenant, queue, trace, reviewer, scores).await
             }
         }
 

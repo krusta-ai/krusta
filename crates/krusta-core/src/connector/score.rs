@@ -1,10 +1,14 @@
 use async_trait::async_trait;
 
 use crate::error::{Error, Result};
-use crate::feedback::{ScoreFilter, ScoreRecord};
-use crate::id::{DatasetItemId, ExperimentId, ScoreId, TenantId};
+use crate::feedback::{
+    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreFilter, ScoreRecord,
+};
+use crate::id::{AnnotationQueueId, DatasetItemId, ExperimentId, ScoreId, TenantId};
 use crate::page::{Page, PageRequest};
+use crate::principal::PrincipalKey;
 use crate::time::Timestamp;
+use crate::trace::TraceId;
 
 /// Keeps the scores of experiments, online scoring, feedback and reviews (RFC 0017).
 ///
@@ -27,8 +31,27 @@ use crate::time::Timestamp;
 ///   survive writes between two pages, and a malformed one is `invalid_input`.
 /// - Deletes are idempotent: deleting what is absent is `Ok`.
 ///
-/// Score analytics (`score_stats`) and annotation queues of RFC 0017 arrive in a later
-/// step, as provided methods that answer `unsupported`.
+/// **Annotation queues** (provided: `unsupported`; a backend implements all or none):
+///
+/// - `put_queue` inserts or replaces (by id) a queue that passes
+///   [`AnnotationQueue::validate`]. `get_queue`, `list_queues` (newest `created_at` first,
+///   then by id) and `delete_queue` work in the queue's tenant; deleting a queue deletes
+///   its entries and keeps the scores its reviews wrote (they are about traces).
+/// - `add_to_queue` adds 1 to [`MAX_QUEUE_BATCH`](crate::feedback::MAX_QUEUE_BATCH)
+///   traces, each at most once, as `needs_review` with `added_at` set by the store; a
+///   trace already in the queue is left as it is. An entry is keyed by its trace.
+/// - `assign` sets or clears `assigned_to`; `list_queue_entries` lists oldest `added_at`
+///   first, then by trace id, optionally only one status.
+/// - `submit_review`, in one atomic step, deletes the
+///   [`Annotation`](crate::feedback::ScoreSource::Annotation) records of this queue,
+///   reviewer and trace, writes `scores` (the rules of `put_scores`), and marks the entry
+///   `reviewed` by `reviewer` with `reviewed_at` set by the store. So a field left out of
+///   a second review does not linger.
+/// - A queue or entry that is absent is `not_found` for `add_to_queue`, `assign`,
+///   `list_queue_entries` and `submit_review`; deletes are idempotent.
+///
+/// Score analytics (`score_stats`) arrive in a later step, as a provided method that
+/// answers `unsupported`.
 #[async_trait]
 pub trait ScoreStore: Send + Sync {
     /// Inserts or replaces (by id) the records of `scores`, all of `tenant`, atomically.
@@ -75,5 +98,190 @@ pub trait ScoreStore: Send + Sync {
     async fn prune_scores(&self, before: Timestamp, limit: u32) -> Result<u64> {
         let _ = (before, limit);
         Err(Error::unsupported("this score store cannot prune"))
+    }
+
+    /// Inserts or replaces (by id) `queue`, in its tenant. The default answers
+    /// `unsupported`.
+    async fn put_queue(&self, queue: &AnnotationQueue) -> Result<()> {
+        let _ = queue;
+        Err(queues_unsupported())
+    }
+
+    /// The queue `id` of `tenant`. The default answers `unsupported`.
+    async fn get_queue(
+        &self,
+        tenant: &TenantId,
+        id: &AnnotationQueueId,
+    ) -> Result<Option<AnnotationQueue>> {
+        let _ = (tenant, id);
+        Err(queues_unsupported())
+    }
+
+    /// The queues of `tenant`, newest first. The default answers `unsupported`.
+    async fn list_queues(
+        &self,
+        tenant: &TenantId,
+        page: &PageRequest,
+    ) -> Result<Page<AnnotationQueue>> {
+        let _ = (tenant, page);
+        Err(queues_unsupported())
+    }
+
+    /// Deletes the queue `id` of `tenant` and its entries. The default answers
+    /// `unsupported`.
+    async fn delete_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<()> {
+        let _ = (tenant, id);
+        Err(queues_unsupported())
+    }
+
+    /// Adds `traces` to `queue` as `needs_review`. The default answers `unsupported`.
+    async fn add_to_queue(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        traces: &[EntryTarget],
+    ) -> Result<()> {
+        let _ = (tenant, queue, traces);
+        Err(queues_unsupported())
+    }
+
+    /// Sets (or, with `None`, clears) who should review `trace` in `queue`. The default
+    /// answers `unsupported`.
+    async fn assign(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+        to: Option<&PrincipalKey>,
+    ) -> Result<()> {
+        let _ = (tenant, queue, trace, to);
+        Err(queues_unsupported())
+    }
+
+    /// The entries of `queue`, oldest first, only those in `status` when given. The
+    /// default answers `unsupported`.
+    async fn list_queue_entries(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        status: Option<ReviewStatus>,
+        page: &PageRequest,
+    ) -> Result<Page<QueueEntry>> {
+        let _ = (tenant, queue, status, page);
+        Err(queues_unsupported())
+    }
+
+    /// Replaces `reviewer`'s review of `trace` in `queue` with `scores` and marks the
+    /// entry reviewed, atomically. The default answers `unsupported`.
+    async fn submit_review(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+        reviewer: Option<&PrincipalKey>,
+        scores: &[ScoreRecord],
+    ) -> Result<()> {
+        let _ = (tenant, queue, trace, reviewer, scores);
+        Err(queues_unsupported())
+    }
+}
+
+fn queues_unsupported() -> Error {
+    Error::unsupported("this score store has no annotation queues")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::ErrorCode;
+    use crate::feedback::{CreateQueueRequest, RubricField, RubricKind};
+    use crate::id::ScorerName;
+
+    /// A store with only the required methods.
+    struct Plain;
+
+    #[async_trait]
+    impl ScoreStore for Plain {
+        async fn put_scores(&self, _: &TenantId, _: &[ScoreRecord]) -> Result<()> {
+            Ok(())
+        }
+        async fn get_score(&self, _: &TenantId, _: &ScoreId) -> Result<Option<ScoreRecord>> {
+            Ok(None)
+        }
+        async fn list_scores(
+            &self,
+            _: &TenantId,
+            _: &ScoreFilter,
+            _: &PageRequest,
+        ) -> Result<Page<ScoreRecord>> {
+            Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            })
+        }
+        async fn replace_score(&self, _: &ScoreRecord) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_score(&self, _: &TenantId, _: &ScoreId) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_experiment_scores(&self, _: &TenantId, _: &ExperimentId) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_item_scores(
+            &self,
+            _: &TenantId,
+            _: &[ExperimentId],
+            _: &DatasetItemId,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Without an implementation, every annotation queue method answers `unsupported`,
+    /// also through an `Arc`.
+    #[tokio::test]
+    async fn queue_methods_are_unsupported_by_default() {
+        let store: Arc<dyn ScoreStore> = Arc::new(Plain);
+        let tenant = TenantId::local();
+        let id = AnnotationQueueId::try_from("aq_1").unwrap();
+        let trace = TraceId::try_from("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        let field = RubricField::new(ScorerName::try_from("ok").unwrap(), RubricKind::Boolean);
+        let queue = AnnotationQueue::new(
+            tenant.clone(),
+            id.clone(),
+            CreateQueueRequest::new("review", vec![field]),
+            Timestamp(0),
+        );
+        let page = PageRequest::default();
+        let codes = [
+            store.put_queue(&queue).await.unwrap_err().code(),
+            store.get_queue(&tenant, &id).await.unwrap_err().code(),
+            store.list_queues(&tenant, &page).await.unwrap_err().code(),
+            store.delete_queue(&tenant, &id).await.unwrap_err().code(),
+            store
+                .add_to_queue(&tenant, &id, &[EntryTarget::new(trace.clone(), None)])
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .assign(&tenant, &id, &trace, None)
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .list_queue_entries(&tenant, &id, None, &page)
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .submit_review(&tenant, &id, &trace, None, &[])
+                .await
+                .unwrap_err()
+                .code(),
+        ];
+        assert!(codes.iter().all(|code| *code == ErrorCode::Unsupported));
     }
 }

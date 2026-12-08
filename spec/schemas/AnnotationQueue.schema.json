@@ -1,0 +1,225 @@
+{
+  "$defs": {
+    "AnnotationQueueId": {
+      "description": "Identifier of a annotation queue.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "RubricField": {
+      "description": "One thing a reviewer fills in. Its name becomes the scorer of the score written.",
+      "properties": {
+        "description": {
+          "description": "What the reviewer should judge, at most [`MAX_TEXT_CHARS`] characters.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "direction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScoreDirection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which way is better. Default: higher is better."
+        },
+        "kind": {
+          "$ref": "#/$defs/RubricKind",
+          "description": "The kind of answer."
+        },
+        "name": {
+          "$ref": "#/$defs/ScorerName",
+          "description": "The field's name: the [`ScorerName`] of the scores written for it."
+        },
+        "required": {
+          "default": false,
+          "description": "Whether a review must answer it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "RubricKind": {
+      "description": "The kind of answer a rubric field takes.",
+      "oneOf": [
+        {
+          "description": "Yes or no: 1 or 0.",
+          "properties": {
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A number between `min` and `max`, normalized to [0, 1].",
+          "properties": {
+            "max": {
+              "description": "The highest value.",
+              "format": "double",
+              "type": "number"
+            },
+            "min": {
+              "description": "The lowest value.",
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "scale",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "min",
+            "max"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One of `options`: the value is 1 and the option is the score's `label`.",
+          "properties": {
+            "options": {
+              "description": "The options, 1 to [`MAX_LABEL_OPTIONS`], distinct.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "label",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "options"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Free text: the value is 1 and the text is the record's `comment`.",
+          "properties": {
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Read back from a newer version: shown read-only and cannot be answered, so a\nrequired one blocks the review with `unsupported`.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ScoreDirection": {
+      "description": "Which way is better. Hallucination, toxicity and bias are `lower_is_better`.",
+      "oneOf": [
+        {
+          "const": "higher_is_better",
+          "description": "1 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "lower_is_better",
+          "description": "0 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A direction added by a newer version; read as `higher_is_better`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "TenantId": {
+      "description": "Identifier of a tenant.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/AnnotationQueue.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A queue of traces for people to review against a rubric.",
+  "properties": {
+    "created_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "Creation time."
+    },
+    "description": {
+      "description": "What the queue is for, at most [`MAX_TEXT_CHARS`] characters.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "id": {
+      "$ref": "#/$defs/AnnotationQueueId",
+      "description": "The queue's id."
+    },
+    "name": {
+      "description": "Display name, 1 to [`MAX_QUEUE_NAME_CHARS`] characters.",
+      "type": "string"
+    },
+    "rubric": {
+      "description": "What a reviewer fills in for each entry: 1 to [`MAX_RUBRIC_FIELDS`] fields with\ndistinct names.",
+      "items": {
+        "$ref": "#/$defs/RubricField"
+      },
+      "type": "array"
+    },
+    "tenant_id": {
+      "$ref": "#/$defs/TenantId",
+      "description": "Tenant the queue belongs to (RFC 0011)."
+    }
+  },
+  "required": [
+    "tenant_id",
+    "id",
+    "name",
+    "rubric",
+    "created_at"
+  ],
+  "title": "AnnotationQueue",
+  "type": "object"
+}
