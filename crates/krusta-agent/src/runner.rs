@@ -48,7 +48,7 @@ impl AgentRunner for Agent {
         Agent::tools(self)
     }
 
-    /// `true`: the tool loop serves [`RunInput::tool_mocks`] (RFC 0017).
+    /// The scorers set with [`AgentBuilder::online_scorer`](crate::AgentBuilder::online_scorer).
     fn online_scorers(&self) -> &[OnlineScorer] {
         self.config()
             .online
@@ -56,6 +56,7 @@ impl AgentRunner for Agent {
             .map_or(&[], |online| online.scorers.as_slice())
     }
 
+    /// `true`: the tool loop serves [`RunInput::tool_mocks`] (RFC 0017).
     fn supports_tool_mocks(&self) -> bool {
         true
     }

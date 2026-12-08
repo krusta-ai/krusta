@@ -9,7 +9,7 @@ use std::time::Duration;
 use krusta_core::connector::{ModelProvider, ModelSettings, TraceExporter};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId, ToolName};
-use krusta_core::online::{MAX_JOB_SCORERS, OnlineScorer, OnlineScoring};
+use krusta_core::online::{OnlineScorer, OnlineScoring, check_scorer_set};
 use krusta_core::runner::RequestContext;
 use krusta_core::tool::{Tool, ToolApprovalRequest, ToolApprovalResponse, ToolSpec};
 use krusta_core::trace::SpanRecord;
@@ -698,8 +698,8 @@ impl Agent {
     }
 }
 
-/// The agent's online scoring, checked: scorers need a worker, at most
-/// [`MAX_JOB_SCORERS`] of them, distinct by name. A worker without scorers does nothing.
+/// The agent's online scoring, checked: scorers need a worker, and form a valid set
+/// ([`check_scorer_set`]). A worker without scorers does nothing.
 fn online_scoring(
     agent: &AgentId,
     scorers: Vec<OnlineScorer>,
@@ -713,22 +713,8 @@ fn online_scoring(
             "agent `{agent}` has online scorers but no online_scoring worker"
         )));
     };
-    if scorers.len() > MAX_JOB_SCORERS {
-        return Err(Error::invalid_input(format!(
-            "agent `{agent}` has {} online scorers; at most {MAX_JOB_SCORERS}",
-            scorers.len()
-        )));
-    }
-    let mut names = HashSet::new();
-    if let Some(name) = scorers
-        .iter()
-        .map(OnlineScorer::name)
-        .find(|name| !names.insert(*name))
-    {
-        return Err(Error::conflict(format!(
-            "agent `{agent}` has two online scorers named `{name}`"
-        )));
-    }
+    check_scorer_set(&scorers)
+        .map_err(|err| Error::new(err.code(), format!("agent `{agent}`: {}", err.message())))?;
     Ok(Some(Scoring { scorers, worker }))
 }
 
@@ -769,6 +755,8 @@ where
     let trace_error = job.trace_error.take();
     let tracer = job.tracer.take();
     let spans = end_trace(tracer.clone(), trace_error.or(run_error)).await;
+    // A run that failed after it completed (the structuring model, or a strict parse
+    // that gave up) is not scored: the caller got no answer to grade.
     let (structured, scoring) = result?;
     if let Some(scoring) = scoring {
         scoring.hand_off(tracer.as_deref(), spans);
@@ -1151,7 +1139,9 @@ impl AgentBuilder {
 
     /// The worker that scores the runs [`online_scorer`](Self::online_scorer)s select,
     /// such as `krusta_evals::OnlineWorker`. The agent hands each selected run over after
-    /// it completes and its spans are exported, and never waits for it.
+    /// it completes and its spans are exported, and never waits for it. Scoring is best
+    /// effort: a run dropped before its spans are exported is not scored, and a run whose
+    /// export failed is still handed over with the spans it had.
     pub fn online_scoring(mut self, worker: Arc<dyn OnlineScoring>) -> Self {
         self.online_scoring = Some(worker);
         self

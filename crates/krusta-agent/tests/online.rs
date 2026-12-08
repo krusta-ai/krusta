@@ -5,6 +5,8 @@
 
 mod support;
 
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
@@ -12,7 +14,7 @@ use krusta_agent::{Agent, AgentBuilder, GenerateOptions, StopReason};
 use krusta_core::connector::{SampledExporter, TraceExporter};
 use krusta_core::event::RunEvent;
 use krusta_core::experiment::ExperimentRef;
-use krusta_core::id::{DatasetItemId, ExperimentId, RunId, ScorerName, UserId};
+use krusta_core::id::{DatasetItemId, ExperimentId, RunId, ScorerName, ThreadId, UserId};
 use krusta_core::message::{Message, Role};
 use krusta_core::online::{
     EligibilityFilter, FilterField, Handoff, OnlineRun, OnlineScorer, OnlineScoring,
@@ -33,6 +35,8 @@ use support::{Echo, ScriptedModel, calls, text};
 struct Worker {
     runs: Mutex<Vec<OnlineRun>>,
     full: bool,
+    /// Every call of `submit`, taken or not.
+    calls: AtomicUsize,
 }
 
 impl Worker {
@@ -50,6 +54,7 @@ impl Worker {
 
 impl OnlineScoring for Worker {
     fn submit(&self, run: OnlineRun) -> Handoff {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         if self.full {
             return Handoff::Full;
         }
@@ -297,6 +302,66 @@ async fn structured_runs_are_scored_and_a_full_worker_never_fails_a_run() {
         .await
         .unwrap();
     assert_eq!(output.text, "a");
+    assert_eq!(
+        full.calls.load(Ordering::Relaxed),
+        1,
+        "handed over, and dropped"
+    );
+}
+
+#[tokio::test]
+async fn streamed_runs_and_runs_that_reach_max_steps_are_scored() {
+    let worker = Arc::new(Worker::default());
+    let model = ScriptedModel::new([
+        text("streamed"),
+        text(r#"{"ok": true}"#),
+        calls(&[("c1", "lookup", json!({}))]),
+    ]);
+    let agent = builder(model, &worker)
+        .tool_arc(Echo::new("lookup") as _)
+        .online_scorer(scorer("all", 1.0))
+        .build()
+        .unwrap();
+    let _: Vec<_> = agent
+        .stream("Hi", GenerateOptions::default())
+        .collect()
+        .await;
+    let _: Vec<_> = agent
+        .stream_as::<Answer>("Ok?", GenerateOptions::default())
+        .collect()
+        .await;
+    let output = agent
+        .generate(
+            "Look up",
+            GenerateOptions::default().with_max_steps(NonZeroU32::MIN),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.stop, StopReason::MaxSteps);
+    assert_eq!(worker.runs().len(), 3);
+}
+
+#[tokio::test]
+async fn filters_read_the_runs_thread() {
+    let worker = Arc::new(Worker::default());
+    let filter = EligibilityFilter::Eq {
+        field: FilterField::try_from("thread_id").unwrap(),
+        value: json!("t1"),
+    };
+    let agent = builder(ScriptedModel::new([text("a"), text("b")]), &worker)
+        .online_scorer(scorer("t1", 1.0).with_filter(filter).unwrap())
+        .build()
+        .unwrap();
+    for thread in ["t1", "t2"] {
+        let options = GenerateOptions::default().with_thread(ThreadId::try_from(thread).unwrap());
+        agent.generate("Hi", options).await.unwrap();
+    }
+    let runs = worker.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].run().thread_id.as_ref().map(ThreadId::as_str),
+        Some("t1")
+    );
 }
 
 #[test]

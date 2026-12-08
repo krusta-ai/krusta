@@ -877,6 +877,25 @@ pub struct BackfillResponse {
     pub next_cursor: Option<String>,
 }
 
+/// Checks a set of online scorers, for an agent or an [`OnlineRun`]: 1 to
+/// [`MAX_JOB_SCORERS`] of them (`invalid_input` otherwise), distinct by name (`conflict`
+/// otherwise; a queued [`OnlineScoreJob`] read from the wire answers `invalid_input` for
+/// the same fault, since there it is the sender's input).
+pub fn check_scorer_set(scorers: &[OnlineScorer]) -> Result<()> {
+    check_count_up_to("a set of online scorers", scorers.len(), MAX_JOB_SCORERS)?;
+    let mut names = std::collections::HashSet::new();
+    match scorers
+        .iter()
+        .map(OnlineScorer::name)
+        .find(|name| !names.insert(*name))
+    {
+        Some(repeated) => Err(Error::conflict(format!(
+            "online scorer `{repeated}` is given twice"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// A finished run handed to online scoring (RFC 0017, rule 1), with the scorers that
 /// selected it. Not a wire type: it stays in the process. The agent builds it once the run
 /// completed, its spans were exported, and at least one of its [`OnlineScorer`]s
@@ -905,19 +924,7 @@ impl OnlineRun {
         spans: Vec<SpanRecord>,
         scorers: Vec<OnlineScorer>,
     ) -> Result<Self> {
-        check_count_up_to("an online run's scorers", scorers.len(), MAX_JOB_SCORERS)?;
-        // `conflict`, like the agent builder that sets the scorers up, where a queued
-        // `OnlineScoreJob` read from the wire answers `invalid_input` for the same fault.
-        let mut names = std::collections::HashSet::new();
-        if let Some(repeated) = scorers
-            .iter()
-            .map(OnlineScorer::name)
-            .find(|name| !names.insert(*name))
-        {
-            return Err(Error::conflict(format!(
-                "online scorer `{repeated}` is given twice"
-            )));
-        }
+        check_scorer_set(&scorers)?;
         Ok(Self {
             run,
             messages,
