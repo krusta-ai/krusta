@@ -26,6 +26,7 @@ use krusta_core::observe::{
 };
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, RunStatus};
+use krusta_core::score::ScorerInfo;
 use krusta_core::trace::{SpanRecord, TraceId, UnixNanos};
 use krusta_core::{Error, Result};
 use serde::Deserialize;
@@ -114,6 +115,7 @@ pub(crate) fn id<T: TryFrom<String, Error = Error>>(raw: String) -> ApiResult<T>
 pub(crate) fn protected() -> Router<ServerState> {
     Router::new()
         .route("/agents", get(list_agents))
+        .route("/scorers", get(list_scorers))
         .route("/agents/{agent_id}/runs", post(create_run))
         .route("/runs", get(list_runs))
         .route("/runs/{run_id}", get(get_run))
@@ -166,6 +168,19 @@ async fn list_agents(State(state): State<ServerState>) -> Json<Page<AgentInfo>> 
             description: agent.description().map(str::to_owned),
             tools: agent.tools(),
         })
+        .collect();
+    Json(Page {
+        items,
+        next_cursor: None,
+    })
+}
+
+/// The scorers registered with `ServerBuilder::scorer` (RFC 0017), by name. Any caller
+/// may list them, like the agents: they are the app's, not a tenant's.
+async fn list_scorers(State(state): State<ServerState>) -> Json<Page<ScorerInfo>> {
+    let items = state
+        .scorers()
+        .map(|scorer| scorer.info().clone())
         .collect();
     Json(Page {
         items,

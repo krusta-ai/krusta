@@ -38,6 +38,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/scorers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List scorers
+         * @description The scorers registered on the server, by name: the ones experiments started on the server and online scoring may use. Any authenticated caller may list them.
+         */
+        get: operations["listScorers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/{agent_id}/runs": {
         parameters: {
             query?: never;
@@ -848,6 +868,26 @@ export interface components {
             id: components["schemas"]["AgentId"];
             /** @description Tools the agent can call. */
             tools: components["schemas"]["ToolSpec"][];
+        };
+        /** @description Which way is better. Hallucination, toxicity and bias are `lower_is_better`. */
+        ScoreDirection: "higher_is_better" | "lower_is_better" | "unknown";
+        /** @description Who produced a score: code (checks, text metrics), an LLM judge, or a person. */
+        ScorerKind: "code" | "judge" | "human" | "unknown";
+        /** @description Stable name of a scorer. */
+        ScorerName: string;
+        /**
+         * ScorerInfo
+         * @description Static facts about a scorer, for reports and stored scores.
+         */
+        "ScorerInfo.schema": {
+            /** @description One line, for reports and the Studio. */
+            description: string;
+            /** @description Which way is better. */
+            direction: components["schemas"]["ScoreDirection"];
+            /** @description Who produces the scores. */
+            kind: components["schemas"]["ScorerKind"];
+            /** @description Stable name. */
+            name: components["schemas"]["ScorerName"];
         };
         /** @description Key of a blob, relative to its tenant: 1 to 1,024 UTF-8 bytes (`maxLength` counts characters, so a key with multi-byte characters can pass it and still be rejected), no control character, no backslash, no leading `/`, no `.` or `..` segment. */
         BlobKey: string;
@@ -2326,8 +2366,6 @@ export interface components {
             /** @constant */
             type: "unknown";
         };
-        /** @description Stable name of a scorer. */
-        ScorerName: string;
         /** @description Where an item came from. */
         ItemSource: {
             /** @constant */
@@ -2815,10 +2853,6 @@ export interface components {
             /** @description A message for people: names the tool or the hook, never a secret. */
             message: string;
         };
-        /** @description Which way is better. Hallucination, toxicity and bias are `lower_is_better`. */
-        ScoreDirection: "higher_is_better" | "lower_is_better" | "unknown";
-        /** @description Who produced a score: code (checks, text metrics), an LLM judge, or a person. */
-        ScorerKind: "code" | "judge" | "human" | "unknown";
         /** @description A score from 0 to 1. */
         ScoreValue: number;
         /** @description What a scorer says about one run. */
@@ -3976,6 +4010,30 @@ export interface operations {
                 content: {
                     "application/json": {
                         items: components["schemas"]["AgentInfo.schema"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listScorers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Scorers registered on the server, by name. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["ScorerInfo.schema"][];
                     };
                 };
             };

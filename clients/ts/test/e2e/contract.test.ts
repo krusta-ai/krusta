@@ -273,6 +273,11 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     expect((await krusta.listAgents()).map((a) => a.id)).toContain("echo");
   });
 
+  it("scorers", async () => {
+    const scorers = await ok(krusta.raw.GET("/v1/scorers"));
+    expect(scorers.items.map((s) => s.name)).toContain("equals_expected");
+  });
+
   it("runs: create (JSON and SSE), get, replay events", async () => {
     const result = await krusta.createRun("echo", input("first"));
     expect(result.run.status).toBe("completed");
@@ -577,6 +582,7 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     );
     const experimentPath = { experiment_id: "no-such-experiment" };
     calls.push(
+      () => ok(raw.GET("/v1/scorers")),
       () => ok(raw.GET("/v1/experiments")),
       () =>
         ok(

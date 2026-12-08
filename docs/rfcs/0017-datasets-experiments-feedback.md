@@ -1288,7 +1288,9 @@ Rules:
 2. **Sampled from the trace id**, with the same rule as `Sampler::ratio` (the last 8
    bytes of the id against the ratio), so a scorer at 10% and another at 10% score the
    same runs and a scorer at 20% scores those plus others. Without tracing, the run id is
-   hashed (SHA-256, first 8 bytes) instead. A run whose trace was not kept is not
+   hashed instead: the first 8 bytes of its SHA-256, read big-endian and shifted right by
+   one, are kept when below `ratio * 2^63`, like the trace rule (`run_1` gives
+   `0x37ddff8ee13f1e57`, kept at 22% and not at 21%). A run whose trace was not kept is not
    scored, since its score would point at nothing. "Kept" is decided by the app's
    configured trace `Sampler` (the one `SampledExporter` uses), which the agent already
    consults for the root span; with several exporters, a trace is kept when any of
@@ -1320,8 +1322,10 @@ Rules:
    jobs) that carries ids only; the worker reads the run's messages and spans in
    that tenant and writes scores there only. A run whose content is not stored (content
    capture off) is recorded as `not_scorable` in a metric, never guessed.
-5. **Scorers are registered on the app** (`App::scorer`), so the server knows their
-   names and descriptions: `GET /v1/scorers` lists them (RFC 0016's `ScorerInfo`), and a
+5. **Scorers are registered on the server** (`ServerBuilder::scorer`), so it knows their
+   names and descriptions: `GET /v1/scorers` lists them by name (RFC 0016's
+   `ScorerInfo`, in a page with no cursor, to any authenticated caller, like the
+   agents), and a
    stored score whose scorer is not registered is still shown, by name.
 6. **Re-scoring stored traces** (`POST /v1/scorers/{name}/backfill` with a
    `BackfillRequest { filter, limit, cursor }`: a trace filter of RFC 0013, a required
@@ -1723,10 +1727,10 @@ pub struct CreateExperimentRequest {
     /// Default: the dataset's latest version; a dataset with no version is
     /// `invalid_input`.
     pub dataset_version: Option<DatasetVersion>,
-    /// `agent` (registered in the app) or `scorer` (registered with `App::scorer`);
+    /// `agent` (registered in the app) or `scorer` (registered with `ServerBuilder::scorer`);
     /// `custom` and `workflow` are `unsupported` on the server.
     pub target: ExperimentTarget,
-    /// 1 to 20 distinct scorers registered with `App::scorer`; an unknown or repeated
+    /// 1 to 20 distinct scorers registered with `ServerBuilder::scorer`; an unknown or repeated
     /// name is `invalid_input`.
     pub scorers: Vec<ScorerName>,
     /// Defaults as in `ExperimentConfig`.
@@ -1749,7 +1753,7 @@ The route answers `201` with the experiment once it runs (or is already over), s
 be read right away; an unknown agent or scorer is `invalid_input`, and so is an agent
 target with a `version` (the server records the version that ran). A server without
 dataset, experiment and score stores answers `unsupported`. Scorers are registered with
-`ServerBuilder::scorer` until `App::scorer` arrives with online scoring.
+`ServerBuilder::scorer`.
 
 RFC 0012's claims are keyed by run, so experiments get their own small lease in
 `ExperimentStore`, with the same `ttl` and store clock as RFC 0012's claims but no

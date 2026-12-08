@@ -570,9 +570,10 @@ impl<'a> RunFacts<'a> {
 /// Whether a run is in the share `ratio` of the sample: drawn from its trace id with the
 /// rule of [`Sampler::Ratio`](crate::trace::Sampler::Ratio), or, for a run without a
 /// trace, from the first 8 bytes of the SHA-256 of its run id (read as a big-endian
-/// number). Pass `None` only when the app has no tracing: a run whose trace the app's trace
-/// sampler dropped is not scored at all, so the caller checks that first. Deterministic, so scorers at
-/// the same rate grade the same runs, and a scorer at a higher rate grades those and more.
+/// number). Pass `None` only when the app has no tracing: a run whose trace the app's
+/// trace sampler dropped is not scored at all, so the caller checks that first.
+/// Deterministic, so scorers at the same rate grade the same runs, and a scorer at a
+/// higher rate grades those and more.
 ///
 /// ```
 /// use krusta_core::id::RunId;
