@@ -2752,7 +2752,9 @@ export interface components {
              * Format: uint32
              * @description Extra attempts for an item whose target failed with a retryable error. 0 to 5,
              *     default 1. Never retried: mock failures, an attempt that ran past
-             *     `item_timeout_ms`, cancellation, and an attempt that made a live tool call.
+             *     `item_timeout_ms`, cancellation, an attempt that made a live tool call, and any
+             *     attempt of a target that calls tools without serving mocks (nothing says whether
+             *     it ran one).
              * @default 1
              */
             max_retries: number;
@@ -3423,7 +3425,9 @@ export interface components {
                      * Format: uint32
                      * @description Extra attempts for an item whose target failed with a retryable error. 0 to 5,
                      *     default 1. Never retried: mock failures, an attempt that ran past
-                     *     `item_timeout_ms`, cancellation, and an attempt that made a live tool call.
+                     *     `item_timeout_ms`, cancellation, an attempt that made a live tool call, and any
+                     *     attempt of a target that calls tools without serving mocks (nothing says whether
+                     *     it ran one).
                      * @default 1
                      */
                     max_retries: number;
