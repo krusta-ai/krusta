@@ -1,8 +1,4 @@
-import {
-  useMutation,
-  useQueryClient,
-  type QueryKey,
-} from "@tanstack/react-query";
+import { useMutation, useQueryClient, type QueryKey } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
@@ -30,14 +26,7 @@ interface DeleteRecordProps {
  * cached list, the page goes to `listPath`, and every cached query that names the record
  * is dropped so none refetches into a 404.
  */
-export function DeleteRecord({
-  id,
-  queryKey,
-  listPath,
-  question,
-  remove,
-  children,
-}: DeleteRecordProps) {
+export function DeleteRecord({ id, queryKey, listPath, question, remove, children }: DeleteRecordProps) {
   const [confirming, setConfirming] = useState(false);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -66,11 +55,7 @@ export function DeleteRecord({
     );
   }
   return (
-    <div
-      className="flex flex-wrap items-center gap-2"
-      role="group"
-      aria-label="Confirm delete"
-    >
+    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Confirm delete">
       <span className="text-xs text-subtle">{question}</span>
       <Button
         variant="destructive"
@@ -93,9 +78,7 @@ export function DeleteRecord({
       >
         Cancel
       </Button>
-      {mutation.isError && (
-        <span className="text-xs text-error">{mutation.error.message}</span>
-      )}
+      {mutation.isError && <span className="text-xs text-error">{mutation.error.message}</span>}
     </div>
   );
 }

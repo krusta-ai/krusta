@@ -2,11 +2,7 @@
 // every cached list at once, and every other cached query that names it is dropped so
 // none refetches into a 404.
 
-import type {
-  InfiniteData,
-  QueryClient,
-  QueryKey,
-} from "@tanstack/react-query";
+import type { InfiniteData, QueryClient, QueryKey } from "@tanstack/react-query";
 import type { Page } from "../api/types";
 
 /**
@@ -16,9 +12,7 @@ import type { Page } from "../api/types";
  */
 export function namesRecord(key: QueryKey, id: string): boolean {
   if (key[1] === "list") return false;
-  return key.some(
-    (part) => part === id || (Array.isArray(part) && part.includes(id)),
-  );
+  return key.some((part) => part === id || (Array.isArray(part) && part.includes(id)));
 }
 
 /** `data` without the record `id`, in every loaded page. */
@@ -41,23 +35,14 @@ export function withoutRecord<T extends { id: string }>(
  * Takes the record out of every cached list under `prefix`, so it never flashes there
  * while the list refreshes.
  */
-export function dropFromLists(
-  client: QueryClient,
-  prefix: QueryKey,
-  id: string,
-): void {
-  client.setQueriesData<InfiniteData<Page<{ id: string }>>>(
-    { queryKey: [...prefix, "list"] },
-    (data) => withoutRecord(data, id),
+export function dropFromLists(client: QueryClient, prefix: QueryKey, id: string): void {
+  client.setQueriesData<InfiniteData<Page<{ id: string }>>>({ queryKey: [...prefix, "list"] }, (data) =>
+    withoutRecord(data, id),
   );
 }
 
 /** Drops every cached query under `prefix` that names the record, then refreshes the lists. */
-export async function forgetRecord(
-  client: QueryClient,
-  prefix: QueryKey,
-  id: string,
-): Promise<void> {
+export async function forgetRecord(client: QueryClient, prefix: QueryKey, id: string): Promise<void> {
   client.removeQueries({
     queryKey: prefix,
     predicate: (q) => namesRecord(q.queryKey, id),

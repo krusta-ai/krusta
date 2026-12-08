@@ -1,30 +1,14 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import {
-  Link,
-  useNavigate,
-  useParams,
-  useSearch,
-} from "@tanstack/react-router";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, Search, Upload } from "lucide-react";
 import { Fragment, useState } from "react";
-import {
-  deleteDataset,
-  getDataset,
-  listDatasetItems,
-  listDatasetVersions,
-} from "@/api/client";
+import { deleteDataset, getDataset, listDatasetItems, listDatasetVersions } from "@/api/client";
 import { DATASETS_KEY } from "@/api/queries";
 import type { DatasetItem, ItemSource } from "@/api/types";
 import { ErrorNotice, Json } from "@/components/common";
 import { type Imported, ImportPanel } from "@/components/datasets/import";
 import { StoreError } from "@/components/store-error";
-import {
-  CrumbSep,
-  EmptyState,
-  PageBody,
-  PageTitle,
-  TopBar,
-} from "@/components/page";
+import { CrumbSep, EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
 import { StatCard } from "@/components/traces/parts";
 import { Badge } from "@/components/ui/badge";
 import { DeleteRecord } from "@/components/delete-record";
@@ -62,10 +46,7 @@ function DatasetView({ datasetId }: { datasetId: string }) {
   const [importing, setImporting] = useState(false);
   const [imported, setImported] = useState<Imported | null>(null);
   // Sets the given filters (`undefined` clears one) and keeps the others.
-  const setFilter = (next: {
-    version?: number | undefined;
-    q?: string | undefined;
-  }) => {
+  const setFilter = (next: { version?: number | undefined; q?: string | undefined }) => {
     void navigate({
       search: (prev) => {
         const merged = { ...prev, ...next };
@@ -84,8 +65,7 @@ function DatasetView({ datasetId }: { datasetId: string }) {
   });
   const versions = useInfiniteQuery({
     queryKey: [...DATASETS_KEY, "versions", datasetId],
-    queryFn: ({ pageParam, signal }) =>
-      listDatasetVersions(datasetId, { limit: 100, cursor: pageParam }, signal),
+    queryFn: ({ pageParam, signal }) => listDatasetVersions(datasetId, { limit: 100, cursor: pageParam }, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
     enabled: dataset.isSuccess,
@@ -93,11 +73,7 @@ function DatasetView({ datasetId }: { datasetId: string }) {
   const items = useInfiniteQuery({
     queryKey: [...DATASETS_KEY, "items", datasetId, version ?? null, q ?? null],
     queryFn: ({ pageParam, signal }) =>
-      listDatasetItems(
-        datasetId,
-        { version, q, limit: PAGE_SIZE, cursor: pageParam },
-        signal,
-      ),
+      listDatasetItems(datasetId, { version, q, limit: PAGE_SIZE, cursor: pageParam }, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
     enabled: dataset.isSuccess && dataset.data.latest_version != null,
@@ -119,19 +95,14 @@ function DatasetView({ datasetId }: { datasetId: string }) {
           </>
         }
       >
-        {dataset.isSuccess && (
-          <DeleteDataset datasetId={datasetId} name={name} />
-        )}
+        {dataset.isSuccess && <DeleteDataset datasetId={datasetId} name={name} />}
       </TopBar>
       <PageBody>
         {dataset.isPending && <p className="text-subtle">Loading dataset…</p>}
         {dataset.isError && <StoreError error={dataset.error} noun="dataset" />}
         {dataset.isSuccess && (
           <>
-            <PageTitle
-              title={dataset.data.name}
-              subtitle={dataset.data.description}
-            >
+            <PageTitle title={dataset.data.name} subtitle={dataset.data.description}>
               {!importing && (
                 <Button
                   variant="primary"
@@ -146,22 +117,9 @@ function DatasetView({ datasetId }: { datasetId: string }) {
               )}
             </PageTitle>
             <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3">
-              <StatCard
-                label="Items (latest)"
-                value={dataset.data.item_count}
-              />
-              <StatCard
-                label="Latest version"
-                value={latest === null ? "—" : `v${latest}`}
-              />
-              <StatCard
-                label="Dataset id"
-                value={
-                  <span className="font-mono text-xs break-all">
-                    {datasetId}
-                  </span>
-                }
-              />
+              <StatCard label="Items (latest)" value={dataset.data.item_count} />
+              <StatCard label="Latest version" value={latest === null ? "—" : `v${latest}`} />
+              <StatCard label="Dataset id" value={<span className="font-mono text-xs break-all">{datasetId}</span>} />
             </div>
             {importing && (
               <ImportPanel
@@ -179,14 +137,9 @@ function DatasetView({ datasetId }: { datasetId: string }) {
               />
             )}
             {imported !== null && !importing && (
-              <div
-                role="status"
-                className="flex items-center justify-between gap-3 rounded-xl border border-ok/35 bg-ok/10 px-4 py-2.5"
-              >
+              <div role="status" className="flex items-center justify-between gap-3 rounded-xl border border-ok/35 bg-ok/10 px-4 py-2.5">
                 <span>
-                  Imported {imported.items}{" "}
-                  {imported.items === 1 ? "item" : "items"}, now at v
-                  {imported.version}.
+                  Imported {imported.items} {imported.items === 1 ? "item" : "items"}, now at v{imported.version}.
                 </span>
                 <Button
                   variant="ghost"
@@ -215,12 +168,7 @@ function DatasetView({ datasetId }: { datasetId: string }) {
                       className="w-auto"
                       value={version ?? ""}
                       onChange={(e) => {
-                        setFilter({
-                          version:
-                            e.target.value === ""
-                              ? undefined
-                              : Number(e.target.value),
-                        });
+                        setFilter({ version: e.target.value === "" ? undefined : Number(e.target.value) });
                       }}
                     >
                       <option value="">Latest (v{latest})</option>
@@ -229,16 +177,15 @@ function DatasetView({ datasetId }: { datasetId: string }) {
                         .filter((v) => v.version !== latest)
                         .map((v) => (
                           <option key={v.version} value={v.version}>
-                            v{v.version} · {dateFormat.format(v.created_at)} ·{" "}
-                            {v.changed} changed
+                            v{v.version} · {dateFormat.format(v.created_at)} · {v.changed} changed
                           </option>
                         ))}
                       {/* A linked version not loaded yet still shows as selected. */}
                       {version !== undefined &&
                         version !== latest &&
-                        !versions.data?.pages.some((p) =>
-                          p.items.some((v) => v.version === version),
-                        ) && <option value={version}>v{version}</option>}
+                        !versions.data?.pages.some((p) => p.items.some((v) => v.version === version)) && (
+                          <option value={version}>v{version}</option>
+                        )}
                     </Select>
                   </label>
                   {versions.hasNextPage && (
@@ -250,9 +197,7 @@ function DatasetView({ datasetId }: { datasetId: string }) {
                         void versions.fetchNextPage();
                       }}
                     >
-                      {versions.isFetchingNextPage
-                        ? "Loading…"
-                        : "Older versions"}
+                      {versions.isFetchingNextPage ? "Loading…" : "Older versions"}
                     </Button>
                   )}
                   <form
@@ -260,15 +205,10 @@ function DatasetView({ datasetId }: { datasetId: string }) {
                     onSubmit={(e) => {
                       e.preventDefault();
                       const text = search.trim();
-                      setFilter({
-                        q: text === "" ? undefined : firstChars(text, 200),
-                      });
+                      setFilter({ q: text === "" ? undefined : firstChars(text, 200) });
                     }}
                   >
-                    <Search
-                      className="pointer-events-none absolute left-2.5 size-3.5 text-subtle"
-                      aria-hidden
-                    />
+                    <Search className="pointer-events-none absolute left-2.5 size-3.5 text-subtle" aria-hidden />
                     <input
                       type="search"
                       aria-label="Search items"
@@ -283,18 +223,10 @@ function DatasetView({ datasetId }: { datasetId: string }) {
                     />
                   </form>
                 </div>
-                {items.isPending && (
-                  <p className="text-subtle">Loading items…</p>
-                )}
+                {items.isPending && <p className="text-subtle">Loading items…</p>}
                 {items.isError && <ErrorNotice error={items.error} />}
                 {items.isSuccess && rows.length === 0 && (
-                  <EmptyState
-                    title={
-                      q === undefined
-                        ? "No items in this version."
-                        : "No item matches the search."
-                    }
-                  />
+                  <EmptyState title={q === undefined ? "No items in this version." : "No item matches the search."} />
                 )}
                 {rows.length > 0 && <ItemTable items={rows} />}
                 {items.hasNextPage && (
@@ -325,9 +257,7 @@ function sourceLabel(source: ItemSource): string {
     case "trace":
       return "trace";
     case "import":
-      return "file_name" in source && typeof source.file_name === "string"
-        ? source.file_name
-        : "import";
+      return "file_name" in source && typeof source.file_name === "string" ? source.file_name : "import";
     default:
       return source.type;
   }
@@ -373,78 +303,41 @@ function ItemTable({ items }: { items: DatasetItem[] }) {
                         className="flex w-full items-center gap-1.5 text-left font-mono text-xs hover:text-ember-soft"
                       >
                         {expanded ? (
-                          <ChevronDown
-                            className="size-3.5 shrink-0"
-                            aria-hidden
-                          />
+                          <ChevronDown className="size-3.5 shrink-0" aria-hidden />
                         ) : (
-                          <ChevronRight
-                            className="size-3.5 shrink-0"
-                            aria-hidden
-                          />
+                          <ChevronRight className="size-3.5 shrink-0" aria-hidden />
                         )}
                         <span className="truncate">{item.id}</span>
                       </button>
                     </td>
-                    <td
-                      className={cn(td, "truncate font-mono text-xs text-soft")}
-                    >
-                      {preview(item.input)}
-                    </td>
-                    <td
-                      className={cn(
-                        td,
-                        "truncate font-mono text-xs text-muted-foreground",
-                      )}
-                    >
-                      {item.ground_truth == null
-                        ? "—"
-                        : preview(item.ground_truth)}
+                    <td className={cn(td, "truncate font-mono text-xs text-soft")}>{preview(item.input)}</td>
+                    <td className={cn(td, "truncate font-mono text-xs text-muted-foreground")}>
+                      {item.ground_truth == null ? "—" : preview(item.ground_truth)}
                     </td>
                     <td className={cn(td, "truncate")}>
-                      <Badge
-                        tone={item.source.type === "trace" ? "info" : "muted"}
-                      >
-                        {sourceLabel(item.source)}
-                      </Badge>
+                      <Badge tone={item.source.type === "trace" ? "info" : "muted"}>{sourceLabel(item.source)}</Badge>
                     </td>
-                    <td
-                      className={cn(
-                        td,
-                        "text-right font-mono text-xs text-muted-foreground",
-                      )}
-                    >
-                      v{item.version}
-                    </td>
+                    <td className={cn(td, "text-right font-mono text-xs text-muted-foreground")}>v{item.version}</td>
                   </tr>
                   {expanded && (
                     <tr>
-                      <td
-                        colSpan={5}
-                        className="border-t border-border bg-background/40 px-3 py-3"
-                      >
+                      <td colSpan={5} className="border-t border-border bg-background/40 px-3 py-3">
                         <div className="grid gap-3 md:grid-cols-2">
                           <ItemField label="Input" value={item.input} />
-                          <ItemField
-                            label="Ground truth"
-                            value={item.ground_truth}
-                          />
+                          <ItemField label="Ground truth" value={item.ground_truth} />
                           <ItemField label="Metadata" value={item.metadata} />
-                          {item.source.type === "trace" &&
-                            "trace_id" in item.source && (
-                              <div className="flex flex-col gap-1">
-                                <span className="text-xs text-subtle">
-                                  Source trace
-                                </span>
-                                <Link
-                                  to="/traces/$traceId"
-                                  params={{ traceId: item.source.trace_id }}
-                                  className="font-mono text-xs text-ember-soft hover:text-[#ffb380]"
-                                >
-                                  {item.source.trace_id}
-                                </Link>
-                              </div>
-                            )}
+                          {item.source.type === "trace" && "trace_id" in item.source && (
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-subtle">Source trace</span>
+                              <Link
+                                to="/traces/$traceId"
+                                params={{ traceId: item.source.trace_id }}
+                                className="font-mono text-xs text-ember-soft hover:text-[#ffb380]"
+                              >
+                                {item.source.trace_id}
+                              </Link>
+                            </div>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -470,13 +363,7 @@ function ItemField({ label, value }: { label: string; value: unknown }) {
 }
 
 /** Delete with an inline confirmation (no browser dialog), then back to the list. */
-function DeleteDataset({
-  datasetId,
-  name,
-}: {
-  datasetId: string;
-  name: string;
-}) {
+function DeleteDataset({ datasetId, name }: { datasetId: string; name: string }) {
   return (
     <DeleteRecord
       id={datasetId}

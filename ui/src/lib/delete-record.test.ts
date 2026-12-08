@@ -1,12 +1,7 @@
 import { QueryClient, type InfiniteData } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import type { Page } from "../api/types";
-import {
-  dropFromLists,
-  forgetRecord,
-  namesRecord,
-  withoutRecord,
-} from "./delete-record";
+import { dropFromLists, forgetRecord, namesRecord, withoutRecord } from "./delete-record";
 
 interface Row {
   id: string;
@@ -36,9 +31,7 @@ describe("namesRecord", () => {
 
 describe("withoutRecord", () => {
   it("removes the record from every page", () => {
-    expect(withoutRecord(pages(["a", "b"], ["c", "b"]), "b")).toEqual(
-      pages(["a"], ["c"]),
-    );
+    expect(withoutRecord(pages(["a", "b"], ["c", "b"]), "b")).toEqual(pages(["a"], ["c"]));
   });
 
   it("keeps an empty cache empty", () => {
@@ -58,16 +51,12 @@ describe("cache cleanup", () => {
     client.setQueryData(["datasets", "get", "exp_1"], { id: "exp_1" });
 
     dropFromLists(client, key, "exp_1");
-    expect(client.getQueryData([...key, "list", null])).toEqual(
-      pages(["exp_2"]),
-    );
+    expect(client.getQueryData([...key, "list", null])).toEqual(pages(["exp_2"]));
     expect(client.getQueryData([...key, "list", "ds_1"])).toEqual(pages([]));
 
     await forgetRecord(client, key, "exp_1");
     expect(client.getQueryData([...key, "get", "exp_1"])).toBeUndefined();
-    expect(
-      client.getQueryData([...key, "compare", "exp_2", ["exp_1"]]),
-    ).toBeUndefined();
+    expect(client.getQueryData([...key, "compare", "exp_2", ["exp_1"]])).toBeUndefined();
     expect(client.getQueryData([...key, "get", "exp_2"])).toEqual({
       id: "exp_2",
     });
@@ -75,8 +64,6 @@ describe("cache cleanup", () => {
     expect(client.getQueryData(["datasets", "get", "exp_1"])).toEqual({
       id: "exp_1",
     });
-    expect(client.getQueryData([...key, "list", null])).toEqual(
-      pages(["exp_2"]),
-    );
+    expect(client.getQueryData([...key, "list", null])).toEqual(pages(["exp_2"]));
   });
 });
