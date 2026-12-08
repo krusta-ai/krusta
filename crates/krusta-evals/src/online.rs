@@ -35,6 +35,8 @@ use krusta_core::time::Timestamp;
 use krusta_core::{Error, Result};
 use tokio::sync::{Semaphore, mpsc};
 
+use crate::unwind::unwinding;
+
 /// Runs waiting to be scored, by default; one more makes `submit` answer `Full`.
 pub const DEFAULT_ONLINE_CAPACITY: usize = 1024;
 
@@ -129,8 +131,9 @@ impl fmt::Debug for OnlineWorkerBuilder {
 }
 
 impl OnlineWorkerBuilder {
-    /// Runs that may wait to be scored. Default [`DEFAULT_ONLINE_CAPACITY`]. Zero makes
-    /// [`build`](Self::build) fail with `invalid_input`.
+    /// Runs that may wait to be scored. Default [`DEFAULT_ONLINE_CAPACITY`]. Each waiting
+    /// run holds its messages and spans in memory, so the bound is in runs, not bytes.
+    /// Zero makes [`build`](Self::build) fail with `invalid_input`.
     pub fn capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
         self
@@ -143,8 +146,9 @@ impl OnlineWorkerBuilder {
         self
     }
 
-    /// How long one scorer may take on one run; past it the score is dropped and counted
-    /// in [`OnlineStats::timed_out`]. Default [`DEFAULT_ONLINE_TIMEOUT`]. Zero makes
+    /// How long one scorer may take on one run, and then the store to write its score;
+    /// past it the score is dropped and counted in [`OnlineStats::timed_out`] (or
+    /// [`OnlineStats::store_errors`] for the write). Default [`DEFAULT_ONLINE_TIMEOUT`]. Zero makes
     /// [`build`](Self::build) fail with `invalid_input`.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -188,11 +192,12 @@ pub struct OnlineStats {
     pub scored: u64,
     /// Scorer results that were `not_scorable` (or of a newer kind), so not written.
     pub not_scorable: u64,
-    /// Scorers that failed.
+    /// Scorers that failed: an error, a panic, a score under another name than the
+    /// scorer's, or one a [`ScoreRecord`] refuses.
     pub failed: u64,
     /// Scorers that ran past the timeout.
     pub timed_out: u64,
-    /// Scores the store failed to write.
+    /// Scores the store failed to write, or did not write within the timeout.
     pub store_errors: u64,
 }
 
@@ -240,6 +245,7 @@ impl Task {
         let task = Arc::new(self);
         while let Some(run) = runs.recv().await {
             let (run, messages, spans, scorers) = run.into_parts();
+            // `turns` always returns one turn at least, so the fallback is never used.
             let mut input = ScoreInput::from_turns(turns(messages))
                 .unwrap_or_else(|_| ScoreInput::new(Vec::new(), Vec::new()));
             input.spans = spans;
@@ -263,34 +269,36 @@ impl Task {
         }
     }
 
-    /// Runs one scorer on one run and writes its score.
+    /// Runs one scorer on one run and writes its score. A panic counts as a failure, and
+    /// a result under another name than the scorer's is refused, so a scorer never
+    /// replaces another's score.
     async fn score(&self, job: &Job, scorer: &OnlineScorer) {
-        let result = tokio::time::timeout(self.timeout, scorer.scorer().score(&job.input)).await;
-        let score = match result {
-            Ok(Ok(ScoreResult::Scored(score))) => score,
+        let work = unwinding("the scorer", scorer.scorer().score(&job.input));
+        let score = match tokio::time::timeout(self.timeout, work).await {
+            Ok(Ok(ScoreResult::Scored(score))) if score.scorer == *scorer.name() => score,
+            Ok(Ok(ScoreResult::Scored(_)) | Err(_)) => {
+                return Counters::add(&self.stats.failed, 1);
+            }
             Ok(Ok(_)) => return Counters::add(&self.stats.not_scorable, 1),
-            Ok(Err(_)) => return Counters::add(&self.stats.failed, 1),
             Err(_) => return Counters::add(&self.stats.timed_out, 1),
         };
-        let record = ScoreRecord::new(
+        // A score the record refuses (a reason or label too long) is the scorer's fault.
+        let Ok(record) = ScoreRecord::new(
             job.run.tenant_id.clone(),
             job.target.clone(),
             ScoreSource::Online,
             score,
             None,
             Timestamp::now(),
-        );
-        let written = match record {
-            Ok(record) => {
-                self.scores
-                    .put_scores(&job.run.tenant_id, std::slice::from_ref(&record))
-                    .await
-            }
-            Err(err) => Err(err),
+        ) else {
+            return Counters::add(&self.stats.failed, 1);
         };
-        match written {
-            Ok(()) => Counters::add(&self.stats.scored, 1),
-            Err(_) => Counters::add(&self.stats.store_errors, 1),
+        let write = self
+            .scores
+            .put_scores(&job.run.tenant_id, std::slice::from_ref(&record));
+        match tokio::time::timeout(self.timeout, write).await {
+            Ok(Ok(())) => Counters::add(&self.stats.scored, 1),
+            Ok(Err(_)) | Err(_) => Counters::add(&self.stats.store_errors, 1),
         }
     }
 }

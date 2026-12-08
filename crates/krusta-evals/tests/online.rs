@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use krusta_core::connector::ScoreStore;
 use krusta_core::feedback::{ScoreFilter, ScoreRecord, ScoreSource, ScoreTarget};
-use krusta_core::id::{AgentId, ScorerName, TenantId};
+use krusta_core::id::{AgentId, DatasetItemId, ExperimentId, ScoreId, ScorerName, TenantId};
 use krusta_core::memory::MemoryScoreStore;
 use krusta_core::message::Message;
 use krusta_core::online::{Handoff, OnlineRun, OnlineScorer, OnlineScoring};
-use krusta_core::page::PageRequest;
+use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::Run;
 use krusta_core::score::{
     NotScorable, ScoreDirection, ScoreInput, ScoreResult, ScoreValue, Scorer, ScorerInfo,
@@ -30,6 +30,9 @@ enum Behaviour {
     NotScorable,
     Fail,
     Hang,
+    Panic,
+    /// Scores 1 under another scorer's name.
+    Impostor,
     /// Counts its start, waits for the notify, then scores 1.
     Gate(Arc<Notify>, Arc<AtomicUsize>),
 }
@@ -57,6 +60,17 @@ impl Scorer for Test {
             ))),
             Behaviour::Fail => Err(Error::model("judge down")),
             Behaviour::Hang => std::future::pending().await,
+            #[expect(clippy::panic, reason = "a scorer with a bug")]
+            Behaviour::Panic => panic!("scorer bug"),
+            Behaviour::Impostor => {
+                let other = ScorerInfo::new(
+                    ScorerName::try_from("grade").unwrap(),
+                    ScoreDirection::HigherIsBetter,
+                    ScorerKind::Code,
+                    "someone else",
+                );
+                Ok(other.score(ScoreValue::ONE).into())
+            }
             Behaviour::Gate(gate, started) => {
                 started.fetch_add(1, Ordering::SeqCst);
                 gate.notified().await;
@@ -120,7 +134,7 @@ async fn settled(worker: &OnlineWorker, done: impl Fn(&OnlineStats) -> bool) -> 
     stats
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn graded_runs_are_written_to_their_root_span_or_run() {
     let store = Arc::new(MemoryScoreStore::new());
     let worker = OnlineWorker::builder(Arc::clone(&store) as Arc<dyn ScoreStore>)
@@ -181,26 +195,27 @@ async fn failures_are_counted_and_write_nothing() {
         scorer("skip", Behaviour::NotScorable),
         scorer("fail", Behaviour::Fail),
         scorer("hang", Behaviour::Hang),
+        scorer("panic", Behaviour::Panic),
+        scorer("impostor", Behaviour::Impostor),
         scorer("grade", Behaviour::Grade),
     ];
     assert_eq!(
-        worker.submit(online(run(true), "good", scorers)),
+        worker.submit(online(run(true), "bad", scorers)),
         Handoff::Accepted
     );
-    let stats = settled(&worker, |s| s.timed_out == 1).await;
+    let stats = settled(&worker, |s| s.timed_out == 1 && s.failed == 3).await;
     assert_eq!(
-        (
-            stats.accepted,
-            stats.scored,
-            stats.not_scorable,
-            stats.failed
-        ),
-        (1, 1, 1, 1)
+        (stats.accepted, stats.scored, stats.not_scorable),
+        (1, 1, 1)
     );
-    assert_eq!(stored(&store).await.len(), 1, "only the graded score");
+    // The impostor's 1 did not replace the real `grade` score of 0.
+    let records = stored(&store).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].score.value, ScoreValue::ZERO);
 }
 
-#[tokio::test]
+// The yields below let the worker's task run: this needs the current-thread runtime.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn scorers_run_within_the_limit_and_a_full_queue_drops_runs() {
     let store = Arc::new(MemoryScoreStore::new());
     let worker = OnlineWorker::builder(Arc::clone(&store) as Arc<dyn ScoreStore>)
@@ -247,6 +262,86 @@ async fn scorers_run_within_the_limit_and_a_full_queue_drops_runs() {
         settled(&worker, |s| s.scored > before).await;
     }
     assert_eq!(worker.stats().scored, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_queue_drains_after_the_worker_is_dropped_and_writes_time_out() {
+    let store = Arc::new(MemoryScoreStore::new());
+    let worker = OnlineWorker::builder(Arc::clone(&store) as Arc<dyn ScoreStore>)
+        .build()
+        .unwrap();
+    for _ in 0..3 {
+        let grade = vec![scorer("grade", Behaviour::Grade)];
+        assert_eq!(
+            worker.submit(online(run(false), "good", grade)),
+            Handoff::Accepted
+        );
+    }
+    drop(worker);
+    for _ in 0..1000 {
+        if stored(&store).await.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(stored(&store).await.len(), 3);
+
+    // A store that never answers holds the permit only until the timeout.
+    let worker = OnlineWorker::builder(Arc::new(Stuck))
+        .concurrency(1)
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let grade = vec![scorer("grade", Behaviour::Grade)];
+        assert_eq!(
+            worker.submit(online(run(false), "good", grade)),
+            Handoff::Accepted
+        );
+    }
+    let stats = settled(&worker, |s| s.store_errors == 2).await;
+    assert_eq!(stats.scored, 0);
+}
+
+/// A score store whose writes never finish.
+struct Stuck;
+
+#[async_trait]
+impl ScoreStore for Stuck {
+    async fn put_scores(&self, _: &TenantId, _: &[ScoreRecord]) -> Result<()> {
+        std::future::pending().await
+    }
+    async fn get_score(&self, _: &TenantId, _: &ScoreId) -> Result<Option<ScoreRecord>> {
+        Ok(None)
+    }
+    async fn list_scores(
+        &self,
+        _: &TenantId,
+        _: &ScoreFilter,
+        _: &PageRequest,
+    ) -> Result<Page<ScoreRecord>> {
+        Ok(Page {
+            items: Vec::new(),
+            next_cursor: None,
+        })
+    }
+    async fn replace_score(&self, _: &ScoreRecord) -> Result<()> {
+        Ok(())
+    }
+    async fn delete_score(&self, _: &TenantId, _: &ScoreId) -> Result<()> {
+        Ok(())
+    }
+    async fn delete_experiment_scores(&self, _: &TenantId, _: &ExperimentId) -> Result<()> {
+        Ok(())
+    }
+    async fn delete_item_scores(
+        &self,
+        _: &TenantId,
+        _: &[ExperimentId],
+        _: &DatasetItemId,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[tokio::test]

@@ -3,12 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use futures_util::FutureExt;
 use futures_util::future::{Either, join_all, select};
 use futures_util::stream::{self, StreamExt};
 use krusta_core::cancel::{CancelOnDrop, CancellationToken};
@@ -31,6 +29,8 @@ use tokio::sync::Notify;
 mod store;
 
 use store::{StoreRun, Stores};
+
+use crate::unwind::unwinding;
 
 use super::{EvalTarget, ExperimentHooks, ExperimentObserver, ExperimentReport, TargetContext};
 
@@ -411,22 +411,6 @@ fn millis(ms: u64) -> Duration {
 /// Runs `work` under `limit`; `None` when it ran past it (its future is dropped).
 async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
     tokio::time::timeout(limit, work).await.ok()
-}
-
-/// Runs user code, turning a panic into an `internal` error that names `what` and
-/// carries the panic's message.
-async fn unwinding<T>(what: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
-    AssertUnwindSafe(work)
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|payload| {
-            let message = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("no message");
-            Err(Error::internal(format!("{what} panicked: {message}")))
-        })
 }
 
 /// The experiment's error for a failing experiment hook.
