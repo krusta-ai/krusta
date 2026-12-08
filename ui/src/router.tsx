@@ -10,6 +10,8 @@ const AgentsPage = lazyRouteComponent(() => import("./routes/agents"), "AgentsPa
 const ExperimentComparePage = lazyRouteComponent(() => import("./routes/experiment-compare"), "ExperimentComparePage");
 const ExperimentPage = lazyRouteComponent(() => import("./routes/experiment"), "ExperimentPage");
 const ExperimentsPage = lazyRouteComponent(() => import("./routes/experiments"), "ExperimentsPage");
+const QueuePage = lazyRouteComponent(() => import("./routes/queue"), "QueuePage");
+const QueuesPage = lazyRouteComponent(() => import("./routes/queues"), "QueuesPage");
 const DatasetPage = lazyRouteComponent(() => import("./routes/dataset"), "DatasetPage");
 const DatasetsPage = lazyRouteComponent(() => import("./routes/datasets"), "DatasetsPage");
 const ApprovalsPage = lazyRouteComponent(() => import("./routes/approvals"), "ApprovalsPage");
@@ -91,6 +93,17 @@ const experimentRoute = createRoute({
   component: ExperimentPage,
 });
 
+const queuesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/annotation-queues", component: QueuesPage });
+
+const queueRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/annotation-queues/$queueId",
+  // The tab: entries to review (the default) or reviewed ones.
+  validateSearch: (search: Record<string, unknown>): { status?: "reviewed" } =>
+    search.status === "reviewed" ? { status: "reviewed" } : {},
+  component: QueuePage,
+});
+
 const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: SettingsPage });
 
 const routeTree = rootRoute.addChildren([
@@ -106,6 +119,8 @@ const routeTree = rootRoute.addChildren([
   experimentsRoute,
   experimentCompareRoute,
   experimentRoute,
+  queuesRoute,
+  queueRoute,
   settingsRoute,
 ]);
 
