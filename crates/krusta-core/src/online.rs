@@ -45,13 +45,15 @@ use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::id::{AgentId, RunId, ScorerName, TenantId};
+use crate::id::{AgentId, ProjectId, ResourceId, RunId, ScorerName, TenantId, ThreadId, UserId};
 use crate::observe::TraceFilter;
+use crate::runner::RequestContext;
 use crate::score::Scorer;
-use crate::trace::{SampleRatio, SpanId, TraceId};
+use crate::trace::{SampleRatio, SpanId, TraceId, ratio_keeps, ratio_keeps_bits};
 
 /// Deepest nesting of an [`EligibilityFilter`]: a filter with no children has depth 1.
 pub const MAX_FILTER_DEPTH: usize = 8;
@@ -73,7 +75,7 @@ pub const MAX_BACKFILL_JOBS: u32 = 10_000;
 
 /// What an [`EligibilityFilter`] reads from a run. On the wire a string: `tenant_id`,
 /// `project_id`, `agent_id`, `thread_id`, `resource_id`, `user_id`, or `context.<key>` for
-/// a value of the run's [`RequestContext`](crate::runner::RequestContext)`::values`. The
+/// a value of the run's [`RequestContext`]`::values`. The
 /// key is flat, not a path: `context.a.b` reads the key `a.b`. Its length is counted in
 /// characters (Unicode scalar values).
 ///
@@ -306,6 +308,71 @@ impl EligibilityFilter {
         crate::dataset::check_size("eligibility filter", self, MAX_FILTER_BYTES)
     }
 
+    /// Whether `facts` match. A field the run does not have (a context key that is not
+    /// there, or any `context.<key>` when the context is not known) makes a comparison
+    /// false; `exists` is true for a key whose value is `null`. An
+    /// [`Unknown`](Self::Unknown) filter matches nothing.
+    ///
+    /// ```
+    /// use krusta_core::id::AgentId;
+    /// use krusta_core::online::{EligibilityFilter, FilterField, RunFacts};
+    /// use krusta_core::runner::RequestContext;
+    /// use serde_json::json;
+    ///
+    /// let mut context = RequestContext::default();
+    /// context.values.insert("tier".into(), json!(3));
+    /// let agent = AgentId::try_from("support")?;
+    /// let facts = RunFacts::from_context(&context, &agent);
+    ///
+    /// let filter = EligibilityFilter::Gte { field: FilterField::try_from("context.tier")?, value: 2.0 };
+    /// assert!(filter.matches(&facts));
+    /// let filter = EligibilityFilter::Eq { field: FilterField::try_from("context.tier")?, value: json!(3.0) };
+    /// assert!(filter.matches(&facts), "numbers compare by value");
+    /// let filter = EligibilityFilter::Ne { field: FilterField::try_from("thread_id")?, value: json!("t1") };
+    /// assert!(!filter.matches(&facts), "no thread: false");
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    #[must_use]
+    pub fn matches(&self, facts: &RunFacts<'_>) -> bool {
+        match self {
+            Self::Eq { field, value } => facts.get(field).is_some_and(|v| json_eq(&v, value)),
+            Self::Ne { field, value } => facts.get(field).is_some_and(|v| !json_eq(&v, value)),
+            Self::Gt { field, value } => facts.number(field).is_some_and(|v| v > *value),
+            Self::Gte { field, value } => facts.number(field).is_some_and(|v| v >= *value),
+            Self::Lt { field, value } => facts.number(field).is_some_and(|v| v < *value),
+            Self::Lte { field, value } => facts.number(field).is_some_and(|v| v <= *value),
+            Self::In { field, values } => facts
+                .get(field)
+                .is_some_and(|v| values.iter().any(|value| json_eq(&v, value))),
+            Self::Exists { field } => facts.get(field).is_some(),
+            Self::And { filters } => filters.iter().all(|filter| filter.matches(facts)),
+            Self::Or { filters } => filters.iter().any(|filter| filter.matches(facts)),
+            Self::Not { filter } => !filter.matches(facts),
+            Self::Unknown => false,
+        }
+    }
+
+    /// Whether the filter reads a `context.<key>` field anywhere. A backfill skips the
+    /// runs such a filter selects, since request contexts are not stored.
+    #[must_use]
+    pub fn reads_context(&self) -> bool {
+        match self {
+            Self::Eq { field, .. }
+            | Self::Ne { field, .. }
+            | Self::Gt { field, .. }
+            | Self::Gte { field, .. }
+            | Self::Lt { field, .. }
+            | Self::Lte { field, .. }
+            | Self::In { field, .. }
+            | Self::Exists { field } => !field.is_id(),
+            Self::And { filters } | Self::Or { filters } => {
+                filters.iter().any(EligibilityFilter::reads_context)
+            }
+            Self::Not { filter } => filter.reads_context(),
+            Self::Unknown => false,
+        }
+    }
+
     fn check(&self, depth: usize) -> Result<()> {
         if depth > MAX_FILTER_DEPTH {
             return Err(Error::invalid_input(format!(
@@ -359,6 +426,176 @@ fn check_order(field: &FilterField, value: f64) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// JSON equality with numbers compared by value, so `1` equals `1.0`, at any depth.
+fn json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => number_eq(x, y),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| json_eq(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(key, x)| y.get(key).is_some_and(|y| json_eq(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Two integers compare exactly (`2^53 + 1` is not `2^53`); with a float on either side,
+/// as `f64`.
+fn number_eq(x: &serde_json::Number, y: &serde_json::Number) -> bool {
+    if let (Some(x), Some(y)) = (x.as_i64(), y.as_i64()) {
+        return x == y;
+    }
+    if let (Some(x), Some(y)) = (x.as_u64(), y.as_u64()) {
+        return x == y;
+    }
+    if (x.is_i64() || x.is_u64()) && (y.is_i64() || y.is_u64()) {
+        // One is negative and the other is above `i64::MAX`.
+        return false;
+    }
+    x.as_f64().zip(y.as_f64()).is_some_and(|(x, y)| x == y)
+}
+
+/// What an [`EligibilityFilter`] reads about one run: its ids and, when known, the values
+/// of its request context. Build it with [`from_context`](Self::from_context) for a run
+/// that just finished, or [`new`](Self::new) and the `with_*` methods for a stored run,
+/// whose context is not known.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct RunFacts<'a> {
+    /// The run's tenant.
+    pub tenant_id: &'a TenantId,
+    /// Its project, if any.
+    pub project_id: Option<&'a ProjectId>,
+    /// The agent that ran.
+    pub agent_id: &'a AgentId,
+    /// Its thread, if any.
+    pub thread_id: Option<&'a ThreadId>,
+    /// Its resource, if any.
+    pub resource_id: Option<&'a ResourceId>,
+    /// The user it ran for, if any.
+    pub user_id: Option<&'a UserId>,
+    /// `RequestContext::values`; `None` when not known, so every `context.<key>` is
+    /// missing.
+    pub values: Option<&'a Map<String, Value>>,
+}
+
+impl<'a> RunFacts<'a> {
+    /// A run of `agent_id` in `tenant_id`, with nothing else known.
+    #[must_use]
+    pub const fn new(tenant_id: &'a TenantId, agent_id: &'a AgentId) -> Self {
+        Self {
+            tenant_id,
+            project_id: None,
+            agent_id,
+            thread_id: None,
+            resource_id: None,
+            user_id: None,
+            values: None,
+        }
+    }
+
+    /// A run of `agent_id` for the caller of `context`: its tenant, project and user,
+    /// and its values.
+    #[must_use]
+    pub fn from_context(context: &'a RequestContext, agent_id: &'a AgentId) -> Self {
+        let caller = &context.caller;
+        Self {
+            project_id: caller.scope.project_id.as_ref(),
+            user_id: caller.principal.as_ref().and_then(|p| p.user_id()),
+            values: Some(&context.values),
+            ..Self::new(&caller.scope.tenant_id, agent_id)
+        }
+    }
+
+    /// With the run's request context values; `None` when they are not known.
+    #[must_use]
+    pub const fn with_values(mut self, values: Option<&'a Map<String, Value>>) -> Self {
+        self.values = values;
+        self
+    }
+
+    /// With the run's project.
+    #[must_use]
+    pub const fn with_project(mut self, project_id: Option<&'a ProjectId>) -> Self {
+        self.project_id = project_id;
+        self
+    }
+
+    /// With the run's thread.
+    #[must_use]
+    pub const fn with_thread(mut self, thread_id: Option<&'a ThreadId>) -> Self {
+        self.thread_id = thread_id;
+        self
+    }
+
+    /// With the run's resource.
+    #[must_use]
+    pub const fn with_resource(mut self, resource_id: Option<&'a ResourceId>) -> Self {
+        self.resource_id = resource_id;
+        self
+    }
+
+    /// With the user the run was for.
+    #[must_use]
+    pub const fn with_user(mut self, user_id: Option<&'a UserId>) -> Self {
+        self.user_id = user_id;
+        self
+    }
+
+    /// The value of `field`, an id as a JSON string; `None` when the run lacks it.
+    fn get(&self, field: &FilterField) -> Option<Cow<'a, Value>> {
+        let id = |id: Option<&str>| id.map(|id| Cow::Owned(Value::String(id.to_owned())));
+        match &field.0 {
+            Field::TenantId => id(Some(self.tenant_id.as_str())),
+            Field::ProjectId => id(self.project_id.map(ProjectId::as_str)),
+            Field::AgentId => id(Some(self.agent_id.as_str())),
+            Field::ThreadId => id(self.thread_id.map(ThreadId::as_str)),
+            Field::ResourceId => id(self.resource_id.map(ResourceId::as_str)),
+            Field::UserId => id(self.user_id.map(UserId::as_str)),
+            Field::Context(key) => self.values?.get(key).map(Cow::Borrowed),
+        }
+    }
+
+    /// The value of `field` when it is a number.
+    fn number(&self, field: &FilterField) -> Option<f64> {
+        self.get(field)?.as_f64()
+    }
+}
+
+/// Whether a run is in the share `ratio` of the sample: drawn from its trace id with the
+/// rule of [`Sampler::Ratio`](crate::trace::Sampler::Ratio), or, for a run without a
+/// trace, from the first 8 bytes of the SHA-256 of its run id (read as a big-endian
+/// number). Pass `None` only when the app has no tracing: a run whose trace the app's trace
+/// sampler dropped is not scored at all, so the caller checks that first. Deterministic, so scorers at
+/// the same rate grade the same runs, and a scorer at a higher rate grades those and more.
+///
+/// ```
+/// use krusta_core::id::RunId;
+/// use krusta_core::online::sampled;
+/// use krusta_core::trace::{SampleRatio, TraceId};
+///
+/// let run = RunId::try_from("run_1")?;
+/// let trace = TraceId::try_from("0af7651916cd43dd8448eb211c80319c")?;
+/// let all = SampleRatio::try_from(1.0)?;
+/// let none = SampleRatio::try_from(0.0)?;
+/// assert!(sampled(all, Some(&trace), &run));
+/// assert!(!sampled(none, None, &run));
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[must_use]
+pub fn sampled(ratio: SampleRatio, trace_id: Option<&TraceId>, run_id: &RunId) -> bool {
+    if let Some(trace_id) = trace_id {
+        return ratio_keeps(ratio, trace_id);
+    }
+    let digest = Sha256::digest(run_id.as_str().as_bytes());
+    let mut first = [0_u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    ratio_keeps_bits(ratio, u64::from_be_bytes(first))
 }
 
 fn check_count(what: &str, count: usize) -> Result<()> {
@@ -461,6 +698,23 @@ impl OnlineScorer {
     pub const fn filter(&self) -> Option<&EligibilityFilter> {
         self.filter.as_ref()
     }
+
+    /// Whether this scorer grades the run: it is in the [`sampled`] share and matches the
+    /// filter, if any. The caller has already checked that the run's trace was kept, if
+    /// it has one.
+    #[must_use]
+    pub fn selects(
+        &self,
+        facts: &RunFacts<'_>,
+        trace_id: Option<&TraceId>,
+        run_id: &RunId,
+    ) -> bool {
+        sampled(self.sample, trace_id, run_id)
+            && self
+                .filter
+                .as_ref()
+                .is_none_or(|filter| filter.matches(facts))
+    }
 }
 
 impl fmt::Debug for OnlineScorer {
@@ -497,6 +751,7 @@ pub struct OnlineScoreJob {
     pub agent_id: AgentId,
     /// The scorers to run, each an `OnlineScorer` of that agent: 1 to
     /// [`MAX_JOB_SCORERS`], distinct.
+    #[schemars(length(min = 1, max = MAX_JOB_SCORERS), extend("uniqueItems" = true))]
     pub scorers: Vec<ScorerName>,
 }
 
@@ -630,6 +885,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::score::{
+        ScoreDirection, ScoreInput, ScoreResult, ScoreValue, ScorerInfo, ScorerKind,
+    };
 
     fn field(name: &str) -> FilterField {
         FilterField::try_from(name).unwrap()
@@ -820,5 +1078,259 @@ mod tests {
         // Unknown fields are a mistake, not a newer client: refused.
         let typo = serde_json::from_value::<BackfillRequest>(json!({"limit": 5, "limt": 6}));
         assert!(typo.is_err());
+    }
+
+    struct Always(ScorerInfo);
+    #[async_trait::async_trait]
+    impl Scorer for Always {
+        fn info(&self) -> &ScorerInfo {
+            &self.0
+        }
+        async fn score(&self, _: &ScoreInput) -> Result<ScoreResult> {
+            Ok(self.0.score(ScoreValue::ONE).into())
+        }
+    }
+
+    fn facts_with<'a>(
+        tenant: &'a TenantId,
+        agent: &'a AgentId,
+        values: Option<&'a Map<String, Value>>,
+    ) -> RunFacts<'a> {
+        RunFacts::new(tenant, agent).with_values(values)
+    }
+
+    fn eq(name: &str, value: Value) -> EligibilityFilter {
+        EligibilityFilter::Eq {
+            field: field(name),
+            value,
+        }
+    }
+
+    /// Calls `check` with a run of `support` in `acme` on thread `t1`, with context values.
+    fn with_facts(check: impl FnOnce(&RunFacts<'_>)) {
+        let tenant = TenantId::try_from("acme").unwrap();
+        let agent = AgentId::try_from("support").unwrap();
+        let thread = ThreadId::try_from("t1").unwrap();
+        let values = json!({"tier": 3, "plan": "pro", "gone": null, "tags": [1, {"a": 2}]});
+        let values = values.as_object().unwrap();
+        let facts = facts_with(&tenant, &agent, Some(values)).with_thread(Some(&thread));
+        check(&facts);
+    }
+
+    #[test]
+    fn comparisons_read_ids_and_context() {
+        with_facts(|facts| {
+            let yes = [
+                eq("tenant_id", json!("acme")),
+                eq("agent_id", json!("support")),
+                eq("thread_id", json!("t1")),
+                eq("context.tier", json!(3.0)),
+                eq("context.tags", json!([1.0, {"a": 2.0}])),
+                EligibilityFilter::Ne {
+                    field: field("context.plan"),
+                    value: json!("free"),
+                },
+                EligibilityFilter::Gt {
+                    field: field("context.tier"),
+                    value: 2.5,
+                },
+                EligibilityFilter::Gte {
+                    field: field("context.tier"),
+                    value: 3.0,
+                },
+                EligibilityFilter::Lt {
+                    field: field("context.tier"),
+                    value: 4.0,
+                },
+                EligibilityFilter::Lte {
+                    field: field("context.tier"),
+                    value: 3.0,
+                },
+                EligibilityFilter::In {
+                    field: field("context.plan"),
+                    values: vec![json!("x"), json!("pro")],
+                },
+                exists("context.gone"),
+                EligibilityFilter::Not {
+                    filter: Box::new(exists("user_id")),
+                },
+                EligibilityFilter::And {
+                    filters: vec![exists("context.tier"), exists("thread_id")],
+                },
+                EligibilityFilter::Or {
+                    filters: vec![exists("project_id"), exists("thread_id")],
+                },
+            ];
+            for filter in yes {
+                assert!(filter.matches(facts), "{filter:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn comparisons_on_other_or_missing_values_are_false() {
+        with_facts(|facts| {
+            let no = [
+                eq("tenant_id", json!("other")),
+                eq("context.tier", json!("3")),
+                eq("context.tags", json!([1, {"a": 2, "b": 3}])),
+                EligibilityFilter::Ne {
+                    field: field("project_id"),
+                    value: json!("p"),
+                },
+                EligibilityFilter::Ne {
+                    field: field("context.missing"),
+                    value: json!(1),
+                },
+                EligibilityFilter::Gt {
+                    field: field("context.tier"),
+                    value: 3.0,
+                },
+                EligibilityFilter::Lt {
+                    field: field("context.plan"),
+                    value: 9.0,
+                },
+                EligibilityFilter::Gte {
+                    field: field("context.missing"),
+                    value: 0.0,
+                },
+                EligibilityFilter::In {
+                    field: field("context.plan"),
+                    values: vec![json!("x")],
+                },
+                exists("resource_id"),
+                exists("context.missing"),
+                EligibilityFilter::And {
+                    filters: vec![exists("context.tier"), exists("user_id")],
+                },
+                EligibilityFilter::Or {
+                    filters: vec![exists("project_id"), exists("user_id")],
+                },
+                EligibilityFilter::Unknown,
+            ];
+            for filter in no {
+                assert!(!filter.matches(facts), "{filter:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn large_integers_compare_exactly() {
+        assert!(json_eq(
+            &json!(9_007_199_254_740_993_u64),
+            &json!(9_007_199_254_740_993_u64)
+        ));
+        assert!(!json_eq(
+            &json!(9_007_199_254_740_993_u64),
+            &json!(9_007_199_254_740_992_u64)
+        ));
+        assert!(!json_eq(&json!(u64::MAX), &json!(-1)));
+        assert!(json_eq(&json!(-3), &json!(-3.0)));
+        assert!(json_eq(&json!(u64::MAX), &json!(u64::MAX)));
+    }
+
+    #[test]
+    fn unknown_context_matches_no_context_field() {
+        let tenant = TenantId::try_from("acme").unwrap();
+        let agent = AgentId::try_from("support").unwrap();
+        let facts = facts_with(&tenant, &agent, None);
+        assert!(!exists("context.tier").matches(&facts));
+        let filter = EligibilityFilter::Not {
+            filter: Box::new(exists("context.tier")),
+        };
+        assert!(filter.matches(&facts), "not of a missing field is true");
+    }
+
+    #[test]
+    fn facts_from_context_take_the_caller() {
+        let user = UserId::try_from("ana").unwrap();
+        let mut context = RequestContext::for_user(user);
+        context.values.insert("plan".into(), json!("pro"));
+        let agent = AgentId::try_from("support").unwrap();
+        let facts = RunFacts::from_context(&context, &agent);
+        assert!(eq("user_id", json!("ana")).matches(&facts));
+        assert!(eq("tenant_id", json!(context.caller.scope.tenant_id.as_str())).matches(&facts));
+        assert!(eq("context.plan", json!("pro")).matches(&facts));
+    }
+
+    #[test]
+    fn reads_context_finds_context_fields_at_any_depth() {
+        assert!(!exists("thread_id").reads_context());
+        assert!(exists("context.a").reads_context());
+        let nested = EligibilityFilter::Not {
+            filter: Box::new(EligibilityFilter::Or {
+                filters: vec![exists("thread_id"), eq("context.a", json!(1))],
+            }),
+        };
+        assert!(nested.reads_context());
+        assert!(
+            !EligibilityFilter::And {
+                filters: vec![exists("agent_id")]
+            }
+            .reads_context()
+        );
+    }
+
+    #[test]
+    fn sampling_is_deterministic_and_nested() {
+        let half = SampleRatio::try_from(0.5).unwrap();
+        let tenth = SampleRatio::try_from(0.1).unwrap();
+        let runs: Vec<RunId> = (0..2000)
+            .map(|i| RunId::try_from(format!("run_{i}")).unwrap())
+            .collect();
+        let kept = runs.iter().filter(|run| sampled(half, None, run)).count();
+        assert!(
+            (800..1200).contains(&kept),
+            "about half without a trace: {kept}"
+        );
+        for run in &runs {
+            assert_eq!(sampled(half, None, run), sampled(half, None, run));
+            if sampled(tenth, None, run) {
+                assert!(sampled(half, None, run), "a lower rate keeps a subset");
+            }
+        }
+        // Fixed vectors, so other languages can check the rule: the first 8 bytes of the
+        // SHA-256 of `run_1` are 0x37ddff8ee13f1e57 (0.2182 of 2^64), of `run_2`
+        // 0xd7cb4b25c8f391d8 (0.8429).
+        let ratio = |r: f64| SampleRatio::try_from(r).unwrap();
+        let run_1 = RunId::try_from("run_1").unwrap();
+        let run_2 = RunId::try_from("run_2").unwrap();
+        assert!(sampled(ratio(0.22), None, &run_1));
+        assert!(!sampled(ratio(0.21), None, &run_1));
+        assert!(sampled(ratio(0.85), None, &run_2));
+        assert!(!sampled(ratio(0.84), None, &run_2));
+        // With a trace, the decision is the trace sampler's, whatever the run id.
+        let trace = TraceId::try_from("0af7651916cd43dd8448eb211c80319c").unwrap();
+        let sampler = crate::trace::Sampler::Ratio(half);
+        let expected = sampler.should_sample(&crate::trace::SamplingContext::new(&trace, None));
+        assert!(
+            runs.iter()
+                .all(|run| sampled(half, Some(&trace), run) == expected)
+        );
+    }
+
+    #[test]
+    fn scorers_select_sampled_matching_runs() {
+        let tenant = TenantId::try_from("acme").unwrap();
+        let agent = AgentId::try_from("support").unwrap();
+        let facts = RunFacts::new(&tenant, &agent);
+        let run = RunId::try_from("run_1").unwrap();
+        let all = SampleRatio::try_from(1.0).unwrap();
+        let info = ScorerInfo::new(
+            ScorerName::try_from("always").unwrap(),
+            ScoreDirection::HigherIsBetter,
+            ScorerKind::Code,
+            "always 1",
+        );
+        let scorer: Arc<dyn Scorer> = Arc::new(Always(info));
+        let plain = OnlineScorer::new(Arc::clone(&scorer), all);
+        assert!(plain.selects(&facts, None, &run));
+        let filtered = plain
+            .clone()
+            .with_filter(eq("agent_id", json!("other")))
+            .unwrap();
+        assert!(!filtered.selects(&facts, None, &run));
+        let none = OnlineScorer::new(scorer, SampleRatio::try_from(0.0).unwrap());
+        assert!(!none.selects(&facts, None, &run));
     }
 }
