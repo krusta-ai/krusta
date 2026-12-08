@@ -26,25 +26,25 @@ use serde_json::{Map, Value};
 
 use crate::SqliteStore;
 
-mod aggregate;
+pub(crate) mod aggregate;
 
 /// Attribute holding the project of a span (RFC 0011).
 const PROJECT_ID: &str = "krusta.project.id";
 
 /// A SQL fragment and its parameters, in order (`?` placeholders).
 #[derive(Default)]
-struct Sql {
-    text: String,
-    params: Vec<SqlValue>,
+pub(crate) struct Sql {
+    pub(crate) text: String,
+    pub(crate) params: Vec<SqlValue>,
 }
 
 impl Sql {
-    fn push(&mut self, text: &str) -> &mut Self {
+    pub(crate) fn push(&mut self, text: &str) -> &mut Self {
         self.text.push_str(text);
         self
     }
 
-    fn bind(&mut self, value: impl Into<SqlValue>) -> &mut Self {
+    pub(crate) fn bind(&mut self, value: impl Into<SqlValue>) -> &mut Self {
         self.text.push('?');
         self.params.push(value.into());
         self

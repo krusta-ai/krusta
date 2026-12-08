@@ -1,23 +1,26 @@
-//! The steps of `TraceStore::aggregate` that every SQL backend shares (RFC 0013,
-//! "Aggregation"); the backend writes the SQL, these functions run the passes and read
-//! the rows back, so backends rank, cut and order alike (rule 34).
+//! The steps of `TraceStore::aggregate` (RFC 0013, "Aggregation") and
+//! `ScoreStore::score_stats` (RFC 0017, "Score analytics") that every SQL backend shares;
+//! the backend writes the SQL, these functions run the passes and read the rows back, so
+//! backends rank, cut and order alike (rule 34).
 //!
-//! A backend answers each [`Pass`] with one query that groups the matching spans by a
-//! group key and a bucket index and returns one [`GroupedRow`] per group and bucket:
+//! A backend answers each [`Pass`] with one query that groups the matching records (spans
+//! or scores) by a group key and a bucket index and returns one [`GroupedRow`] per group
+//! and bucket:
 //!
 //! - The group key is the text of a JSON array with one item per dimension: `null` when
 //!   the span has no value there, `"s:<text>"` for a string, `"b:true"` or `"b:false"`
 //!   for a boolean, and `"n:<number>"` for a number written as an `f64` that reads back
 //!   to the same value (so `1` and `1.0` are one group, and `1` and `"1"` are two).
-//! - The bucket index is `start_ns / width_ns` in a [`Pass::Buckets`] and `0` in a
-//!   [`Pass::Top`].
+//! - The bucket index is the record's time divided by [`Pass::Buckets`]' `width` (span
+//!   `start_ns`, score `created_at` in milliseconds), and `0` in a [`Pass::Top`].
 //! - The values are the measures in query order, `NULL` for a measure with no numbers.
 
-use std::cmp::Ordering;
 use std::future::Future;
 
+use super::eval::by_first_measure;
 use super::{AggregateQuery, AggregateResult, AggregateRow, GroupValue};
 use crate::error::{Error, ErrorCode, Result};
+use crate::feedback::ScoreAggregateQuery;
 use crate::trace::UnixNanos;
 
 /// One query of an aggregation. Not `#[non_exhaustive]`: a backend that does not know a
@@ -27,16 +30,19 @@ pub enum Pass {
     /// Groups over the whole range, bucket index `0`: the first `fetch` groups ordered by
     /// the first measure, highest first and `NULL` last (`ORDER BY 3 DESC NULLS LAST
     /// LIMIT fetch`). `fetch` is one more than the query's limit, to tell whether more
-    /// groups exist.
+    /// groups exist. For scores, groups tied on the first measure are then ordered by
+    /// each dimension's value, bytewise with `NULL` last, so every backend keeps the same
+    /// groups (span ties are left open by RFC 0013).
     Top {
         /// How many groups to return at most.
         fetch: i64,
     },
-    /// Only the spans of `groups` (group key texts from the first pass), split into
-    /// buckets of `width_ns` nanoseconds.
+    /// Only the records of `groups` (group key texts from the first pass), split into
+    /// buckets of `width`.
     Buckets {
-        /// The bucket width, in nanoseconds.
-        width_ns: i64,
+        /// The bucket width in the unit of the record's time: nanoseconds for spans,
+        /// milliseconds for scores.
+        width: i64,
         /// The group keys to keep.
         groups: Vec<String>,
     },
@@ -105,57 +111,96 @@ pub fn time_bounds(query: &AggregateQuery) -> Result<(i64, i64)> {
 /// # })?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub async fn aggregate_in_passes<F, Fut>(
-    query: &AggregateQuery,
+pub async fn aggregate_in_passes<F, Fut>(query: &AggregateQuery, run: F) -> Result<AggregateResult>
+where
+    F: FnMut(Pass) -> Fut,
+    Fut: Future<Output = Result<Vec<GroupedRow>>>,
+{
+    in_passes(query.limit(), query.bucket_ms(), 1_000_000, run).await
+}
+
+/// [`aggregate_in_passes`] for `ScoreStore::score_stats`: the same passes over score
+/// records, whose time is `created_at` in milliseconds, so [`Pass::Buckets`]' `width` is
+/// `bucket_ms` itself. The answer equals
+/// [`aggregate_scores`](crate::feedback::aggregate_scores) over the same records when the
+/// backend follows [`Pass`].
+///
+/// # Errors
+///
+/// What `run` returns, and `backend` for a group key that does not read back.
+pub async fn aggregate_scores_in_passes<F, Fut>(
+    query: &ScoreAggregateQuery,
+    run: F,
+) -> Result<AggregateResult>
+where
+    F: FnMut(Pass) -> Fut,
+    Fut: Future<Output = Result<Vec<GroupedRow>>>,
+{
+    in_passes(query.limit(), query.bucket_ms(), 1, run).await
+}
+
+/// The passes of an aggregation whose record times count `per_ms` units in a
+/// millisecond.
+async fn in_passes<F, Fut>(
+    limit: u32,
+    bucket_ms: Option<u64>,
+    per_ms: i64,
     mut run: F,
 ) -> Result<AggregateResult>
 where
     F: FnMut(Pass) -> Fut,
     Fut: Future<Output = Result<Vec<GroupedRow>>>,
 {
-    let limit = query.limit();
-    let mut top = run(Pass::Top {
+    let top = run(Pass::Top {
         fetch: i64::from(limit) + 1,
     })
     .await?;
-    top.sort_by(by_first_measure);
+    let mut top = decode_rows(top, None)?;
+    top.sort_by(|a, b| by_first_measure((&a.1.values, &a.1.group), (&b.1.values, &b.1.group)));
     let keep = usize::try_from(limit).unwrap_or(usize::MAX);
     let truncated = top.len() > keep;
     top.truncate(keep);
-    let Some(bucket_ms) = query.bucket_ms() else {
-        let rows = top
-            .into_iter()
-            .map(|r| {
-                Ok(AggregateRow {
-                    bucket_start_ms: None,
-                    group: decode_key(&r.key)?,
-                    values: r.values,
-                })
-            })
-            .collect::<Result<_>>()?;
+    let Some(bucket_ms) = bucket_ms else {
+        let rows = top.into_iter().map(|(_, row)| row).collect();
         return Ok(AggregateResult { rows, truncated });
     };
     let too_wide = || Error::invalid_input("bucket_ms is too large");
     let bucket_ms = i64::try_from(bucket_ms).map_err(|err| too_wide().with_source(err))?;
-    let width_ns = bucket_ms.checked_mul(1_000_000).ok_or_else(too_wide)?;
-    let groups: Vec<String> = top.into_iter().map(|r| r.key).collect();
-    let mut rows = if groups.is_empty() {
+    let width = bucket_ms.checked_mul(per_ms).ok_or_else(too_wide)?;
+    let groups: Vec<String> = top.into_iter().map(|(key, _)| key).collect();
+    let rows = if groups.is_empty() {
         Vec::new()
     } else {
-        run(Pass::Buckets { width_ns, groups }).await?
+        run(Pass::Buckets { width, groups }).await?
     };
-    rows.sort_by(|a, b| a.bucket.cmp(&b.bucket).then_with(|| by_first_measure(a, b)));
-    let rows = rows
-        .into_iter()
+    let mut rows = decode_rows(rows, Some(bucket_ms))?;
+    rows.sort_by(|(_, a), (_, b)| {
+        a.bucket_start_ms
+            .cmp(&b.bucket_start_ms)
+            .then_with(|| by_first_measure((&a.values, &a.group), (&b.values, &b.group)))
+    });
+    Ok(AggregateResult {
+        rows: rows.into_iter().map(|(_, row)| row).collect(),
+        truncated,
+    })
+}
+
+/// Reads the rows of a pass back, each with its key text; `bucket_ms` sets
+/// `bucket_start_ms` from the bucket index.
+fn decode_rows(
+    rows: Vec<GroupedRow>,
+    bucket_ms: Option<i64>,
+) -> Result<Vec<(String, AggregateRow)>> {
+    rows.into_iter()
         .map(|r| {
-            Ok(AggregateRow {
-                bucket_start_ms: Some(r.bucket.saturating_mul(bucket_ms)),
+            let row = AggregateRow {
+                bucket_start_ms: bucket_ms.map(|ms| r.bucket.saturating_mul(ms)),
                 group: decode_key(&r.key)?,
                 values: r.values,
-            })
+            };
+            Ok((r.key, row))
         })
-        .collect::<Result<_>>()?;
-    Ok(AggregateResult { rows, truncated })
+        .collect()
 }
 
 /// Reads a group key back (see the module documentation).
@@ -189,19 +234,6 @@ fn decode_key(text: &str) -> Result<Vec<Option<GroupValue>>> {
             }
         })
         .collect()
-}
-
-/// Highest first measure first, `null` last, then by key text (an order among ties that
-/// is not part of the contract).
-fn by_first_measure(a: &GroupedRow, b: &GroupedRow) -> Ordering {
-    let first = |r: &GroupedRow| r.values.first().copied().flatten();
-    match (first(a), first(b)) {
-        (Some(x), Some(y)) => y.total_cmp(&x),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-    .then_with(|| a.key.cmp(&b.key))
 }
 
 #[cfg(test)]

@@ -14,11 +14,12 @@
 use async_trait::async_trait;
 use krusta_core::connector::ScoreStore;
 use krusta_core::feedback::{
-    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreFilter, ScoreRecord, ScoreSource,
-    ScoreTarget, check_entry_batch, check_experiment_batch, check_prune_limit, check_review_batch,
-    check_score_batch,
+    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreAggregateQuery, ScoreFilter,
+    ScoreRecord, ScoreSource, ScoreTarget, check_entry_batch, check_experiment_batch,
+    check_prune_limit, check_review_batch, check_score_batch,
 };
 use krusta_core::id::{AnnotationQueueId, DatasetItemId, ExperimentId, ScoreId, TenantId};
+use krusta_core::observe::AggregateResult;
 use krusta_core::page::{EntryCursor, Page, PageRequest, QueueCursor, ScoreCursor};
 use krusta_core::principal::PrincipalKey;
 use krusta_core::time::Timestamp;
@@ -29,6 +30,8 @@ use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 
 use crate::store::{collect_rows, from_json, get, to_json};
 use crate::{SqliteStore, annotation};
+
+mod stats;
 
 /// Inserts or replaces one record, keeping the stored `created_at`. The caller checked
 /// it.
@@ -90,14 +93,32 @@ pub(crate) fn upsert(tx: &Transaction<'_>, score: &ScoreRecord) -> Result<()> {
     Ok(())
 }
 
-/// The `WHERE` clause of `list_scores` and its parameters: the tenant, every field of
-/// `filter` that is set, and the keyset position of `cursor`.
+/// The query of `list_scores` and its parameters: the tenant, every field of `filter`
+/// that is set, and the keyset position of `cursor`.
 fn list_query(
     tenant: &TenantId,
     filter: &ScoreFilter,
     cursor: Option<&ScoreCursor>,
 ) -> (String, Vec<SqlValue>) {
-    let mut sql = String::from("SELECT record FROM krusta_scores WHERE tenant_id = ?");
+    let (mut sql, mut values) = filter_conditions(tenant, filter);
+    sql.insert_str(0, "SELECT record FROM krusta_scores WHERE ");
+    if let Some(cursor) = cursor {
+        // Same rows as `created_at < ? OR (created_at = ? AND id > ?)`, written so the
+        // leading `created_at <= ?` gives SQLite an index range instead of a scan from the
+        // newest score.
+        sql.push_str(" AND created_at <= ? AND (created_at < ? OR id > ?)");
+        values.push(SqlValue::from(cursor.created_at.as_millis()));
+        values.push(SqlValue::from(cursor.created_at.as_millis()));
+        values.push(SqlValue::from(cursor.id.as_str().to_owned()));
+    }
+    sql.push_str(" ORDER BY created_at DESC, id LIMIT ?");
+    (sql, values)
+}
+
+/// The conditions on `krusta_scores` for the tenant and every field of `filter` that is
+/// set, joined with `AND`, and their parameters.
+fn filter_conditions(tenant: &TenantId, filter: &ScoreFilter) -> (String, Vec<SqlValue>) {
+    let mut sql = String::from("tenant_id = ?");
     let mut values = vec![SqlValue::from(tenant.as_str().to_owned())];
     let mut text = |sql: &mut String, column: &str, value: Option<&str>| {
         if let Some(value) = value {
@@ -167,16 +188,6 @@ fn list_query(
         sql.push_str(" AND created_at < ?");
         values.push(SqlValue::from(to.as_millis()));
     }
-    if let Some(cursor) = cursor {
-        // Same rows as `created_at < ? OR (created_at = ? AND id > ?)`, written so the
-        // leading `created_at <= ?` gives SQLite an index range instead of a scan from the
-        // newest score.
-        sql.push_str(" AND created_at <= ? AND (created_at < ? OR id > ?)");
-        values.push(SqlValue::from(cursor.created_at.as_millis()));
-        values.push(SqlValue::from(cursor.created_at.as_millis()));
-        values.push(SqlValue::from(cursor.id.as_str().to_owned()));
-    }
-    sql.push_str(" ORDER BY created_at DESC, id LIMIT ?");
     (sql, values)
 }
 
@@ -238,6 +249,14 @@ impl ScoreStore for SqliteStore {
         let (items, next_cursor) =
             page.split_overfetch(rows, |last| ScoreCursor::after(last).to_string());
         Ok(Page { items, next_cursor })
+    }
+
+    async fn score_stats(
+        &self,
+        tenant: &TenantId,
+        query: &ScoreAggregateQuery,
+    ) -> Result<AggregateResult> {
+        stats::score_stats(self, tenant, query).await
     }
 
     async fn replace_score(&self, score: &ScoreRecord) -> Result<()> {

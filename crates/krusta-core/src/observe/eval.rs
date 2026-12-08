@@ -466,7 +466,7 @@ fn by_group(a: &[Option<GroupValue>], b: &[Option<GroupValue>]) -> Ordering {
 }
 
 /// Orders by the first measure, highest first and `null` last, then by group key.
-fn by_first_measure(
+pub(crate) fn by_first_measure(
     a: (&[Option<f64>], &[Option<GroupValue>]),
     b: (&[Option<f64>], &[Option<GroupValue>]),
 ) -> Ordering {

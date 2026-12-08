@@ -1731,6 +1731,7 @@ async fn score_store_conforms() {
     let store = store(&db).await;
     krusta_testkit::score_store::run_all(|| store.clone()).await;
     krusta_testkit::score_store::run_queues(|| store.clone(), tokio::time::sleep).await;
+    krusta_testkit::score_store::run_stats(|| store.clone()).await;
     assert_eq!(schema_version(&db, "score").await, Some(2));
     db.drop().await;
 }

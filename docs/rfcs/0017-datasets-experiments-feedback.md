@@ -1178,8 +1178,11 @@ has none. Groups tied on the first measure are ordered by their values, bytewise
 `null` last, so every backend keeps the same groups at `limit`. Backends reuse RFC
 0013's shared steps, generalized from spans to any record with a group key, a time and
 measure inputs, not copied: the in-memory step behind `observe::eval::aggregate` for the
-memory store, and `observe::sql::aggregate_in_passes` for SQL, which then ranks tied
-groups by value instead of by their JSON text. `feedback::aggregate_scores` is the
+memory store, and the passes behind `observe::sql::aggregate_in_passes` for SQL
+(`aggregate_scores_in_passes`, with buckets in milliseconds). Its first pass orders groups
+tied on the first measure by each dimension's value (`COLLATE "C"` in Postgres, `BINARY`
+in SQLite, `NULLS LAST`) before the limit, and the rows read back are ranked by value,
+not by their JSON text. `feedback::aggregate_scores` is the
 reference answer over a set of records, and `krusta_testkit::score_store::run_stats`
 checks a backend against it. A record whose source this version does not know cannot be
 written, so the suite cannot store one to check its `null` source group (open question).
