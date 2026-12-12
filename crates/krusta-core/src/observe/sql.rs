@@ -20,7 +20,7 @@ use std::future::Future;
 use super::eval::by_first_measure;
 use super::{AggregateQuery, AggregateResult, AggregateRow, GroupValue};
 use crate::error::{Error, ErrorCode, Result};
-use crate::feedback::ScoreAggregateQuery;
+use crate::feedback::{ScoreAggregateQuery, ScoreSourceKind};
 use crate::trace::UnixNanos;
 
 /// One query of an aggregation. Not `#[non_exhaustive]`: a backend that does not know a
@@ -57,6 +57,32 @@ pub struct GroupedRow {
     pub bucket: i64,
     /// One value per measure, in query order.
     pub values: Vec<Option<f64>>,
+}
+
+/// The expression a score store groups the `source` dimension by: `column` when it holds
+/// the wire name of a kind this version knows ([`ScoreSourceKind::ALL`]), else `NULL`, so
+/// a source written by a newer version groups as `null` (`ScoreStore` contract). The
+/// kind names are this crate's constants; `column` must be a trusted column name, never
+/// input, since it is pasted into the SQL as is.
+///
+/// ```
+/// use krusta_core::observe::sql::known_score_source_or_null;
+///
+/// assert_eq!(
+///     known_score_source_or_null("source"),
+///     "CASE WHEN source IN ('experiment', 'online', 'feedback', 'annotation') \
+///      THEN source END"
+/// );
+/// ```
+pub fn known_score_source_or_null(column: &'static str) -> String {
+    let names: Vec<String> = ScoreSourceKind::ALL
+        .iter()
+        .map(|kind| format!("'{}'", kind.as_str()))
+        .collect();
+    format!(
+        "CASE WHEN {column} IN ({}) THEN {column} END",
+        names.join(", ")
+    )
 }
 
 /// The time range of an aggregation as SQL backends store times (`start` included, `end`

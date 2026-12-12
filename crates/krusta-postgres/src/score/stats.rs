@@ -14,9 +14,9 @@
 
 use std::borrow::Cow;
 
-use krusta_core::feedback::{ScoreAggregateQuery, ScoreDimension, ScoreMeasure, ScoreSourceKind};
+use krusta_core::feedback::{ScoreAggregateQuery, ScoreDimension, ScoreMeasure};
 use krusta_core::id::TenantId;
-use krusta_core::observe::sql::{Pass, aggregate_scores_in_passes};
+use krusta_core::observe::sql::{Pass, aggregate_scores_in_passes, known_score_source_or_null};
 use krusta_core::observe::{AggregateResult, NumericAgg};
 use krusta_core::{Error, ErrorCode, Result};
 
@@ -30,7 +30,7 @@ use crate::trace::aggregate::{finish, run};
 fn dimension(dimension: ScoreDimension) -> Result<Cow<'static, str>> {
     Ok(match dimension {
         ScoreDimension::Scorer => "scorer".into(),
-        ScoreDimension::Source => ScoreSourceKind::known_or_null("source").into(),
+        ScoreDimension::Source => known_score_source_or_null("source").into(),
         ScoreDimension::Label => "(record -> 'score' ->> 'label')".into(),
         ScoreDimension::Author => "author".into(),
         _ => return Err(unknown("dimension")),
