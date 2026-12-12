@@ -431,7 +431,7 @@ impl ServerBuilder {
     ///   name: two registered [`scorer`](Self::scorer)s, or an agent's online scorer
     ///   (`AgentRunner::online_scorers`) named like another scorer. The same `Arc`
     ///   registered and attached to agents counts once.
-    /// - `invalid_input` on an invalid [`StreamConfig`], when
+    /// - `invalid_input` on an invalid [`StreamConfig`] or [`RecoveryConfig`], when
     ///   [`require_store`](Self::require_store) was called without a store, on invalid
     ///   trace settings ([`trace_retention`](Self::trace_retention) without a trace store,
     ///   a zero [`trace_query_timeout`](Self::trace_query_timeout)), or when
