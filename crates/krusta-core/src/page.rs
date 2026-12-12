@@ -21,6 +21,14 @@ use crate::{Error, Result};
 /// Largest page any backend must return.
 pub const MAX_PAGE_SIZE: u32 = 1000;
 
+/// Most bytes of JSON in one page of large records (dataset items and item revisions, each
+/// up to 1 MiB, and experiment results, which hold outputs of any size): 8 MiB, half the
+/// Rust client's default response cap. A page stops before it would pass this, even with
+/// fewer than `limit` items, and answers a `next_cursor`; it always holds at least one
+/// item, so a single result larger than the budget makes a page on its own. See
+/// [`PageRequest::split_overfetch_sized`].
+pub const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
+
 /// What page to read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PageRequest {
@@ -87,6 +95,48 @@ impl PageRequest {
         rows.truncate(limit);
         let next_cursor = rows.last().map(cursor_of);
         (rows, next_cursor)
+    }
+
+    /// [`split_overfetch`](Self::split_overfetch) for large records: each row comes with
+    /// its size in bytes (its stored JSON), and the page also stops before its rows pass
+    /// [`MAX_PAGE_BYTES`]. The first row is always kept, so a page is never empty while
+    /// rows remain. When rows are left out, for either reason, the next cursor is
+    /// `cursor_of` the last row kept.
+    ///
+    /// ```
+    /// use krusta_core::page::{MAX_PAGE_BYTES, MessageCursor, PageRequest};
+    ///
+    /// let page = PageRequest::first(10);
+    /// let half = MAX_PAGE_BYTES / 2;
+    /// let rows = vec![(1, half), (2, half), (3, 1)];
+    /// let (rows, next) = page.split_overfetch_sized(rows, |n| MessageCursor(*n).to_string());
+    /// assert_eq!((rows, next.as_deref()), (vec![1, 2], Some("2")));
+    ///
+    /// let (rows, next) = page.split_overfetch_sized(vec![(1, 10)], |n| MessageCursor(*n).to_string());
+    /// assert_eq!((rows, next), (vec![1], None));
+    /// ```
+    pub fn split_overfetch_sized<T>(
+        &self,
+        rows: Vec<(T, usize)>,
+        cursor_of: impl FnOnce(&T) -> String,
+    ) -> (Vec<T>, Option<String>) {
+        let limit = self.effective_limit();
+        let total = rows.len();
+        let mut bytes = 0usize;
+        let mut kept = Vec::with_capacity(total.min(limit));
+        for (row, size) in rows {
+            bytes = bytes.saturating_add(size);
+            if kept.len() == limit || (!kept.is_empty() && bytes > MAX_PAGE_BYTES) {
+                break;
+            }
+            kept.push(row);
+        }
+        let next_cursor = if kept.len() < total {
+            kept.last().map(cursor_of)
+        } else {
+            None
+        };
+        (kept, next_cursor)
     }
 }
 
@@ -697,6 +747,19 @@ mod tests {
 
     use super::*;
     use crate::ErrorCode;
+
+    #[test]
+    fn a_sized_page_keeps_one_oversized_row_and_stops_at_the_limit() {
+        let page = PageRequest::first(2);
+        let cursor = |n: &i64| MessageCursor(*n).to_string();
+        let (rows, next) =
+            page.split_overfetch_sized(vec![(1, MAX_PAGE_BYTES + 1), (2, 1)], cursor);
+        assert_eq!((rows, next.as_deref()), (vec![1], Some("1")));
+        let (rows, next) = page.split_overfetch_sized(vec![(1, 1), (2, 1), (3, 1)], cursor);
+        assert_eq!((rows, next.as_deref()), (vec![1, 2], Some("2")));
+        let (rows, next) = page.split_overfetch_sized(Vec::<(i64, usize)>::new(), cursor);
+        assert_eq!((rows, next), (Vec::new(), None));
+    }
 
     #[test]
     fn an_invalid_message_cursor_keeps_the_parse_error_as_source() {

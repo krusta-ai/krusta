@@ -123,6 +123,9 @@ pub trait DatasetStore: Send + Sync {
     /// The items as of `version` (latest when `None`) that match `filter` (after
     /// [`ItemFilter::validate`]; [`ItemFilter::matches`] is the reference, and
     /// [`ItemFilter::matcher`] runs it over many items), by item id in byte order.
+    ///
+    /// A page also ends before its records pass [`MAX_PAGE_BYTES`](crate::page::MAX_PAGE_BYTES)
+    /// in stored size, keeping at least one, and then carries a next cursor.
     async fn list_items(
         &self,
         tenant: &TenantId,
@@ -134,6 +137,9 @@ pub trait DatasetStore: Send + Sync {
 
     /// Every revision of an item, oldest first; empty for an item the dataset never had,
     /// a purged one or a hidden one.
+    ///
+    /// A page also ends before its records pass [`MAX_PAGE_BYTES`](crate::page::MAX_PAGE_BYTES)
+    /// in stored size, keeping at least one, and then carries a next cursor.
     async fn item_history(
         &self,
         tenant: &TenantId,

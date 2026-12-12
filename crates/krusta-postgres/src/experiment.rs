@@ -523,8 +523,19 @@ impl ExperimentStore for PostgresStore {
             .map_err(db_error)?;
         let stored = rows.iter().map(stored_result).collect::<Result<Vec<_>>>()?;
         drop((rows, client));
-        let rows = decode_results(stored).await?;
-        let (items, next_cursor) = page.split_overfetch(rows, |last| last.item_id.to_string());
+        // Each result counts at the length of its stored record and output against the
+        // page's byte budget.
+        let sizes: Vec<usize> = stored
+            .iter()
+            .map(|(record, output, _)| record.len() + output.as_ref().map_or(0, String::len))
+            .collect();
+        let rows = decode_results(stored)
+            .await?
+            .into_iter()
+            .zip(sizes)
+            .collect();
+        let (items, next_cursor) =
+            page.split_overfetch_sized(rows, |last| last.item_id.to_string());
         Ok(Page { items, next_cursor })
     }
 

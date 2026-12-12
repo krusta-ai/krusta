@@ -33,7 +33,7 @@ use krusta_core::experiment::{
 use krusta_core::id::{
     AgentId, DatasetId, DatasetItemId, ExperimentId, ScorerName, TenantId, WorkerId,
 };
-use krusta_core::page::PageRequest;
+use krusta_core::page::{MAX_PAGE_BYTES, PageRequest};
 use krusta_core::score::{Score, ScoreDirection, ScoreResult, ScoreValue, ScorerKind};
 use krusta_core::time::Timestamp;
 use krusta_core::trace::TraceId;
@@ -61,6 +61,8 @@ where
     concurrent_results_get_distinct_seqs(make()).await;
     results_need_a_live_experiment(make()).await;
     list_item_results_pages_by_item(make()).await;
+    large_results_page_by_bytes(make()).await;
+    an_oversized_result_pages_alone(make()).await;
     item_results_since_reads_by_seq(make()).await;
     delete_removes_results(make()).await;
     purge_keeps_trace_ids_in_a_tombstone(make()).await;
@@ -622,6 +624,96 @@ async fn results_need_a_live_experiment(store: impl ExperimentStore) {
         .expect("list");
     assert_eq!(listed.items.len(), 1);
     clean_up(&store, &[&a]).await;
+}
+
+/// A page of results with large outputs ends at [`MAX_PAGE_BYTES`], well before the
+/// limit, and the cursor still reaches every one.
+async fn large_results_page_by_bytes(store: impl ExperimentStore) {
+    let a = tenant("experiment-results-bytes");
+    let stored = experiment(&a, "exp_1", "ds_1", 1_000);
+    create_running(&store, &stored).await;
+    let big = 1024 * 1024;
+    let count = MAX_PAGE_BYTES / big + 4;
+    // The budget is used, not just respected: records carry some overhead per backend.
+    let full_page = MAX_PAGE_BYTES / (big + 4096);
+    for n in 0..count {
+        let mut put = result("exp_1", &format!("item_{n:02}"), None);
+        put.output = Some(serde_json::Value::String("x".repeat(big)));
+        store.put_item_result(&a, &put).await.expect("put");
+    }
+
+    let mut ids = Vec::new();
+    let mut pages = 0;
+    let mut page = PageRequest::first(100);
+    loop {
+        let listed = store
+            .list_item_results(&a, &stored.id, &page)
+            .await
+            .expect("list");
+        if pages == 0 {
+            assert!(
+                listed.items.len() >= full_page,
+                "a first page of {}",
+                listed.items.len()
+            );
+        }
+        assert!(
+            !listed.items.is_empty(),
+            "every page keeps at least one result"
+        );
+        assert!(
+            listed.items.len() * big <= MAX_PAGE_BYTES,
+            "page of {} results",
+            listed.items.len()
+        );
+        pages += 1;
+        ids.extend(listed.items.iter().map(|r| r.item_id.to_string()));
+        match listed.next_cursor {
+            Some(cursor) => page.cursor = Some(cursor),
+            None => break,
+        }
+    }
+    assert!(pages > 1, "the byte budget cuts the first page");
+    let expected: Vec<_> = (0..count).map(|n| format!("item_{n:02}")).collect();
+    assert_eq!(ids, expected);
+}
+
+/// A result larger than the whole budget makes a page on its own, and the cursor still
+/// reaches the results after it.
+async fn an_oversized_result_pages_alone(store: impl ExperimentStore) {
+    let a = tenant("experiment-results-oversized");
+    let stored = experiment(&a, "exp_1", "ds_1", 1_000);
+    create_running(&store, &stored).await;
+    let mut huge = result("exp_1", "item_0", None);
+    huge.output = Some(serde_json::Value::String("x".repeat(MAX_PAGE_BYTES + 10)));
+    store.put_item_result(&a, &huge).await.expect("put");
+    for id in ["item_1", "item_2"] {
+        store
+            .put_item_result(&a, &result("exp_1", id, None))
+            .await
+            .expect("put");
+    }
+
+    let first = store
+        .list_item_results(&a, &stored.id, &PageRequest::first(100))
+        .await
+        .expect("list");
+    assert_eq!(first.items.len(), 1, "the oversized result alone");
+    let page = PageRequest {
+        limit: 100,
+        cursor: Some(
+            first
+                .next_cursor
+                .expect("a next page after the oversized result"),
+        ),
+    };
+    let rest = store
+        .list_item_results(&a, &stored.id, &page)
+        .await
+        .expect("list the rest");
+    let ids: Vec<_> = rest.items.iter().map(|r| r.item_id.to_string()).collect();
+    assert_eq!(ids, ["item_1", "item_2"]);
+    assert_eq!(rest.next_cursor, None);
 }
 
 async fn list_item_results_pages_by_item(store: impl ExperimentStore) {

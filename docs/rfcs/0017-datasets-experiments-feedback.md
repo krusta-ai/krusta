@@ -1753,6 +1753,12 @@ trace_id)` for queue entries. Score cursors are `krusta_core::page::ScoreCursor`
 (`<created_at millis>:<score id>`, newest first, then by id); SQL stores compare ids
 bytewise (`COLLATE "C"` in Postgres, SQLite's default `BINARY`).
 
+Items and revisions can each be up to `MAX_ITEM_BYTES` (1 MiB), and item results hold
+outputs too, so a page of them also ends before its records would pass
+`krusta_core::page::MAX_PAGE_BYTES` (8 MiB) of stored size, keeping at least one, and then
+carries a next cursor; the limit alone could build a response past the 16 MiB a client
+reads. `PageRequest::split_overfetch_sized` does the cut for every backend.
+
 Queue cursors are `QueueCursor` (`<created_at millis>:<queue id>`, newest first) and
 `EntryCursor` (`<added_at millis>:<trace id>`, oldest first). The entries of one
 `add_to_queue` call share one `added_at`. The store-free checks of `add_to_queue` and

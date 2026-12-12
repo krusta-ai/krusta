@@ -89,7 +89,36 @@ struct Stored {
     experiment: Experiment,
     lease: Option<ExperimentLease>,
     last_seq: u64,
-    results: BTreeMap<DatasetItemId, ItemResult>,
+    results: BTreeMap<DatasetItemId, StoredResult>,
+}
+
+/// A result with its JSON size, measured once when it is written, so a page is cut at
+/// [`MAX_PAGE_BYTES`](crate::page::MAX_PAGE_BYTES) without measuring or copying the rest.
+struct StoredResult {
+    result: ItemResult,
+    size: usize,
+}
+
+/// Counts the bytes written to it and keeps none.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The length of the JSON of `result`, without building it.
+fn json_size(result: &ItemResult) -> Result<usize> {
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, result)
+        .map_err(|err| Error::internal("measure an item result").with_source(err))?;
+    Ok(count.0)
 }
 
 #[derive(Default)]
@@ -326,6 +355,8 @@ impl ExperimentStore for MemoryExperimentStore {
     }
 
     async fn put_item_result(&self, tenant: &TenantId, result: &ItemResult) -> Result<u64> {
+        // Measured before the lock; the `seq` set below changes it by a few bytes at most.
+        let size = json_size(result)?;
         let mut state = lock(&self.state)?;
         let id = &result.experiment_id;
         let stored = state
@@ -344,7 +375,9 @@ impl ExperimentStore for MemoryExperimentStore {
         stored.last_seq = seq;
         let mut result = result.clone();
         result.seq = seq;
-        stored.results.insert(result.item_id.clone(), result);
+        stored
+            .results
+            .insert(result.item_id.clone(), StoredResult { result, size });
         Ok(seq)
     }
 
@@ -363,14 +396,16 @@ impl ExperimentStore for MemoryExperimentStore {
             });
         };
         // `BTreeMap` iterates by item id already; overfetch one row to find the next page.
-        let results: Vec<ItemResult> = stored
+        // The page is cut by count and stored size first, so only its results are copied.
+        let rows: Vec<(&ItemResult, usize)> = stored
             .results
             .iter()
             .filter(|(item, _)| cursor.as_ref().is_none_or(|cursor| *item > cursor))
             .take(page.effective_limit().saturating_add(1))
-            .map(|(_, result)| result.clone())
+            .map(|(_, stored)| (&stored.result, stored.size))
             .collect();
-        let (items, next_cursor) = page.split_overfetch(results, |last| last.item_id.to_string());
+        let (kept, next_cursor) = page.split_overfetch_sized(rows, |last| last.item_id.to_string());
+        let items = kept.into_iter().cloned().collect();
         Ok(Page { items, next_cursor })
     }
 
@@ -389,6 +424,7 @@ impl ExperimentStore for MemoryExperimentStore {
         let mut results: Vec<ItemResult> = stored
             .results
             .values()
+            .map(|stored| &stored.result)
             .filter(|result| result.seq > after_seq)
             .cloned()
             .collect();
@@ -411,7 +447,7 @@ impl ExperimentStore for MemoryExperimentStore {
                 owner == tenant && &stored.experiment.dataset_id == dataset
             })
             .filter_map(|(_, stored)| stored.results.remove(item))
-            .filter_map(|result| result.trace_id)
+            .filter_map(|stored| stored.result.trace_id)
             .collect();
         let key = (tenant.clone(), dataset.clone(), item.clone());
         if removed.is_empty() {
@@ -459,7 +495,7 @@ impl ExperimentStore for MemoryExperimentStore {
                     let results: Vec<ItemResult> = stored
                         .results
                         .values()
-                        .map(ItemResult::without_output)
+                        .map(|stored| stored.result.without_output())
                         .collect();
                     Ok((stored.experiment.clone(), results))
                 })

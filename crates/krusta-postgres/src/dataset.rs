@@ -23,7 +23,7 @@ use krusta_core::dataset::{
     check_totals, item_cursor, name_cursor, version_cursor,
 };
 use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
-use krusta_core::page::{Page, PageRequest};
+use krusta_core::page::{MAX_PAGE_BYTES, Page, PageRequest};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
 use tokio_postgres::error::SqlState;
@@ -427,6 +427,17 @@ fn paged<T>(page: &PageRequest, rows: Vec<T>, cursor_of: impl FnOnce(&T) -> Stri
     Page { items, next_cursor }
 }
 
+/// The page of large `rows` (fetched with one extra), each with the length of its stored
+/// record: at most the page's limit and [`MAX_PAGE_BYTES`](krusta_core::page::MAX_PAGE_BYTES).
+fn sized_paged<T>(
+    page: &PageRequest,
+    rows: Vec<(T, usize)>,
+    cursor_of: impl FnOnce(&T) -> String,
+) -> Page<T> {
+    let (items, next_cursor) = page.split_overfetch_sized(rows, cursor_of);
+    Page { items, next_cursor }
+}
+
 /// Opens a connection and a transaction, runs `$body` with `$tx` bound to it and commits
 /// when the body succeeds; on an error, or when the future is dropped, the transaction
 /// rolls back.
@@ -688,6 +699,8 @@ impl DatasetStore for PostgresStore {
             let at = int(at.get())?;
             let mut last = after.map(|id| id.as_str().to_owned()).unwrap_or_default();
             let mut items = Vec::new();
+            // Bytes of the matches so far: the search stops once they pass the budget.
+            let mut bytes = 0usize;
             // Prepared once for the whole search, and handed to each batch's decode.
             let mut search = filter.matcher();
             // Items in id order with the revision in force at `at`, read in batches;
@@ -715,24 +728,28 @@ impl DatasetStore for PostgresStore {
                     last = get(row, 0)?;
                     records.push(get::<String>(row, 1)?);
                 }
-                let wanted = limit + 1 - items.len();
-                let (matched, used) = blocking(move || {
+                let (have, wanted) = (items.len(), limit + 1 - items.len());
+                let (matched, used, total) = blocking(move || {
                     let mut matched = Vec::new();
                     for record in records {
                         let item = decode_item(&record)?;
                         if search.matches(&item) {
-                            matched.push(item);
-                            if matched.len() == wanted {
+                            bytes = bytes.saturating_add(record.len());
+                            matched.push((item, record.len()));
+                            // Past the budget after two matches, so an oversized first
+                            // item still gets a next cursor.
+                            let past = bytes > MAX_PAGE_BYTES && have + matched.len() >= 2;
+                            if matched.len() == wanted || past {
                                 break;
                             }
                         }
                     }
-                    Ok((matched, search))
+                    Ok((matched, search, bytes))
                 })
                 .await?;
-                search = used;
+                (search, bytes) = (used, total);
                 items.extend(matched);
-                if items.len() > limit {
+                if items.len() > limit || (bytes > MAX_PAGE_BYTES && items.len() >= 2) {
                     return Ok(items);
                 }
                 if !full {
@@ -740,7 +757,7 @@ impl DatasetStore for PostgresStore {
                 }
             }
         })?;
-        Ok(paged(page, items, |item| item.id.to_string()))
+        Ok(sized_paged(page, items, |item| item.id.to_string()))
     }
 
     async fn item_history(
@@ -779,12 +796,12 @@ impl DatasetStore for PostgresStore {
             blocking(move || {
                 records
                     .iter()
-                    .map(|record| decode_revision(record))
+                    .map(|record| Ok((decode_revision(record)?, record.len())))
                     .collect()
             })
             .await
         })?;
-        Ok(paged(page, revisions, |revision| {
+        Ok(sized_paged(page, revisions, |revision| {
             revision.version.to_string()
         }))
     }

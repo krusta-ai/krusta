@@ -32,7 +32,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde_json::Value;
 
 use crate::SqliteStore;
-use crate::store::{collect_rows, from_json, get, to_json};
+use crate::store::{collect_rows, collect_sized_rows, from_json, get, to_json};
 
 /// An experiment row: the record and its lease.
 struct Stored {
@@ -492,10 +492,17 @@ impl ExperimentStore for SqliteStore {
                 let mut rows = stmt
                     .query(params![tenant.as_str(), experiment.as_str(), after, limit])
                     .map_err(Error::backend)?;
-                collect_rows(&mut rows, with_seq(true))
+                // Each result counts at the length of its stored record and output
+                // against the page's byte budget.
+                let read = with_seq(true);
+                collect_sized_rows(&mut rows, |row| {
+                    let size = text_len(row, 0)? + text_len(row, 1)?;
+                    Ok((read(row)?, size))
+                })
             })
             .await?;
-        let (items, next_cursor) = page.split_overfetch(rows, |last| last.item_id.to_string());
+        let (items, next_cursor) =
+            page.split_overfetch_sized(rows, |last| last.item_id.to_string());
         Ok(Page { items, next_cursor })
     }
 
@@ -622,6 +629,16 @@ fn with_seq(with_output: bool) -> impl Fn(&Row<'_>) -> Result<ItemResult> {
         result.seq = stored_seq(get::<i64>(row, 2)?)?;
         Ok(result)
     }
+}
+
+/// The length in bytes of the text in column `index` of `row`, without copying it; 0 for
+/// `NULL`.
+fn text_len(row: &Row<'_>, index: usize) -> Result<usize> {
+    let value = row.get_ref(index).map_err(Error::backend)?;
+    Ok(value
+        .as_bytes_or_null()
+        .map_err(Error::backend)?
+        .map_or(0, <[u8]>::len))
 }
 
 /// A `seq` read back from a column; a negative one is corrupt data.
