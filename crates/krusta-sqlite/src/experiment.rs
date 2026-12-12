@@ -32,7 +32,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde_json::Value;
 
 use crate::SqliteStore;
-use crate::store::{collect_rows, from_json, get, to_json};
+use crate::store::{collect_rows, collect_sized_rows, from_json, get, to_json};
 
 /// An experiment row: the record and its lease.
 struct Stored {
@@ -495,7 +495,7 @@ impl ExperimentStore for SqliteStore {
                 // Each result counts at the length of its stored record and output
                 // against the page's byte budget.
                 let read = with_seq(true);
-                collect_rows(&mut rows, |row| {
+                collect_sized_rows(&mut rows, |row| {
                     let size = text_len(row, 0)? + text_len(row, 1)?;
                     Ok((read(row)?, size))
                 })

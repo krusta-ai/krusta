@@ -633,6 +633,8 @@ async fn large_results_page_by_bytes(store: impl ExperimentStore) {
     create_running(&store, &stored).await;
     let big = 1024 * 1024;
     let count = MAX_PAGE_BYTES / big + 4;
+    // The budget is used, not just respected: records carry some overhead per backend.
+    let full_page = MAX_PAGE_BYTES / (big + 4096);
     for n in 0..count {
         let mut put = result("exp_1", &format!("item_{n:02}"), None);
         put.output = Some(serde_json::Value::String("x".repeat(big)));
@@ -647,6 +649,13 @@ async fn large_results_page_by_bytes(store: impl ExperimentStore) {
             .list_item_results(&a, &stored.id, &page)
             .await
             .expect("list");
+        if pages == 0 {
+            assert!(
+                listed.items.len() >= full_page,
+                "a first page of {}",
+                listed.items.len()
+            );
+        }
         assert!(
             !listed.items.is_empty(),
             "every page keeps at least one result"

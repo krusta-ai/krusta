@@ -1754,7 +1754,7 @@ trace_id)` for queue entries. Score cursors are `krusta_core::page::ScoreCursor`
 bytewise (`COLLATE "C"` in Postgres, SQLite's default `BINARY`).
 
 Items and revisions can each be up to `MAX_ITEM_BYTES` (1 MiB), and item results hold
-outputs too, so a page of them also ends once its records reach
+outputs too, so a page of them also ends before its records would pass
 `krusta_core::page::MAX_PAGE_BYTES` (8 MiB) of stored size, keeping at least one, and then
 carries a next cursor; the limit alone could build a response past the 16 MiB a client
 reads. `PageRequest::split_overfetch_sized` does the cut for every backend.

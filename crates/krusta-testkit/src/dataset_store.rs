@@ -60,6 +60,7 @@ async fn read_checks<S: DatasetStore, F: Fn() -> S>(make: &F) {
     list_items_filters(make()).await;
     history_and_versions_page(make()).await;
     large_records_page_by_bytes(make()).await;
+    large_history_pages_by_bytes(make()).await;
     cursors_survive_writes(make()).await;
     broken_cursors_are_invalid_input(make()).await;
 }
@@ -862,13 +863,15 @@ async fn list_items_pages_in_byte_order(store: impl DatasetStore) {
     );
 }
 
-/// A page of large items or revisions ends at [`MAX_PAGE_BYTES`] of records, well before
+/// A page of large items ends at [`MAX_PAGE_BYTES`] of records, well before
 /// the limit, and the cursor still reaches every one.
 async fn large_records_page_by_bytes(store: impl DatasetStore) {
     let t = tenant("ds-page-bytes");
     let dataset = create(&store, &t, "large").await;
     let big = MAX_ITEM_BYTES - 1024;
     let count = MAX_PAGE_BYTES / big + 4;
+    // The budget is used, not just respected: records carry some overhead per backend.
+    let full_page = MAX_PAGE_BYTES / (big + 4096);
     let items: Vec<_> = (0..count)
         .map(|n| NewItem::new(json!("x".repeat(big))).with_id(item_id(&format!("dsi_{n:02}"))))
         .collect();
@@ -882,6 +885,13 @@ async fn large_records_page_by_bytes(store: impl DatasetStore) {
             .list_items(&t, &dataset.id, None, &filter, &page)
             .await
             .unwrap();
+        if pages == 0 {
+            assert!(
+                got.items.len() >= full_page,
+                "a first page of {}",
+                got.items.len()
+            );
+        }
         assert!(!got.items.is_empty(), "every page keeps at least one item");
         assert!(
             got.items.len() * big <= MAX_PAGE_BYTES,
@@ -898,9 +908,21 @@ async fn large_records_page_by_bytes(store: impl DatasetStore) {
     assert!(pages > 1, "the byte budget cuts the first page");
     let expected: Vec<_> = (0..count).map(|n| format!("dsi_{n:02}")).collect();
     assert_eq!(ids, expected);
+}
 
-    // The history of one item rewritten with large values pages the same way.
+/// The history of one item rewritten with large values pages by bytes like its items.
+async fn large_history_pages_by_bytes(store: impl DatasetStore) {
+    let t = tenant("ds-history-bytes");
+    let dataset = create(&store, &t, "large").await;
+    let big = MAX_ITEM_BYTES - 1024;
+    let count = MAX_PAGE_BYTES / big + 4;
+    let full_page = MAX_PAGE_BYTES / (big + 4096);
     let id = item_id("dsi_00");
+    let first_value = NewItem::new(json!("x".repeat(big))).with_id(id.clone());
+    store
+        .import_items(&t, &dataset.id, &[first_value])
+        .await
+        .unwrap();
     for n in 0..count {
         let value = json!(format!("{n}{}", "y".repeat(big)));
         let write = upsert(vec![NewItem::new(value).with_id(id.clone())]);
@@ -914,6 +936,13 @@ async fn large_records_page_by_bytes(store: impl DatasetStore) {
             .item_history(&t, &dataset.id, &id, &page)
             .await
             .unwrap();
+        if pages == 0 {
+            assert!(
+                got.items.len() >= full_page,
+                "a first page of {}",
+                got.items.len()
+            );
+        }
         assert!(
             !got.items.is_empty(),
             "every page keeps at least one revision"

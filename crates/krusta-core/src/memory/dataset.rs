@@ -279,17 +279,21 @@ fn next_version(latest: Option<DatasetVersion>) -> Result<DatasetVersion> {
 /// A page of large `items` (already past the cursor, in order) with their stored sizes:
 /// at most the page's limit and [`MAX_PAGE_BYTES`](crate::page::MAX_PAGE_BYTES), and the
 /// cursor of the last one when more follow.
-fn sized_page_of<T>(
-    items: impl Iterator<Item = (T, u64)>,
+/// The page is cut before anything is copied, so only its records are cloned.
+fn sized_page_of<'a, T: Clone + 'a>(
+    items: impl Iterator<Item = (&'a T, u64)>,
     page: &PageRequest,
     cursor_of: impl FnOnce(&T) -> String,
 ) -> Page<T> {
-    let rows: Vec<(T, usize)> = items
+    let rows: Vec<(&'a T, usize)> = items
         .take(page.effective_limit() + 1)
         .map(|(item, size)| (item, usize::try_from(size).unwrap_or(usize::MAX)))
         .collect();
-    let (items, next_cursor) = page.split_overfetch_sized(rows, cursor_of);
-    Page { items, next_cursor }
+    let (kept, next_cursor) = page.split_overfetch_sized(rows, |last| cursor_of(last));
+    Page {
+        items: kept.into_iter().cloned().collect(),
+        next_cursor,
+    }
 }
 
 /// A page of `items` (already past the cursor, in order): at most the page's limit, and
@@ -528,8 +532,7 @@ impl DatasetStore for MemoryDatasetStore {
             .items
             .range((start, Bound::Unbounded))
             .filter_map(|(_, item)| item.sized_at(version))
-            .filter(|(item, _)| matcher.matches(item))
-            .map(|(item, size)| (item.clone(), size));
+            .filter(|(item, _)| matcher.matches(item));
         Ok(sized_page_of(items, page, |item| item.id.to_string()))
     }
 
@@ -550,7 +553,7 @@ impl DatasetStore for MemoryDatasetStore {
             .into_iter()
             .flat_map(|item| &item.revisions)
             .filter(|stored| after.is_none_or(|after| stored.revision.version > after))
-            .map(|stored| (stored.revision.clone(), stored.size));
+            .map(|stored| (&stored.revision, stored.size));
         Ok(sized_page_of(revisions, page, |revision| {
             revision.version.to_string()
         }))

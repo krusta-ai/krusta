@@ -466,6 +466,26 @@ pub(crate) fn collect_rows<T>(
     Ok(items)
 }
 
+/// Like [`collect_rows`] for large records: `convert` returns each row with its stored
+/// size, and reading stops once the rows pass
+/// [`MAX_PAGE_BYTES`](krusta_core::page::MAX_PAGE_BYTES), since
+/// [`PageRequest::split_overfetch_sized`] keeps none past that.
+pub(crate) fn collect_sized_rows<T>(
+    rows: &mut rusqlite::Rows<'_>,
+    convert: impl Fn(&Row<'_>) -> Result<(T, usize)>,
+) -> Result<Vec<(T, usize)>> {
+    let mut items = Vec::new();
+    let mut bytes = 0usize;
+    while bytes <= krusta_core::page::MAX_PAGE_BYTES
+        && let Some(row) = rows.next().map_err(Error::backend)?
+    {
+        let (item, size) = convert(row)?;
+        bytes = bytes.saturating_add(size);
+        items.push((item, size));
+    }
+    Ok(items)
+}
+
 #[async_trait]
 impl ThreadStore for SqliteStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
