@@ -27,7 +27,13 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# Only for `benches/item_search.rs` (AGENTS.md rule 6).
+criterion.workspace = true
 tokio.workspace = true
+
+[[bench]]
+name = "item_search"
+harness = false
 
 [lints]
 workspace = true
