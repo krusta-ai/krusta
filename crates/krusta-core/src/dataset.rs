@@ -46,11 +46,13 @@ pub const MAX_DATASET_ITEM_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_DATASET_BYTES: usize = 256 * 1024;
 /// Most items created or updated, and most deleted, in one [`ItemWrite`].
 pub const MAX_WRITE_ITEMS: usize = 1000;
-/// Longest description, in characters.
+/// Longest description, in characters. Every free text of RFC 0017 (descriptions, mock
+/// error messages, score comments, queue texts) shares this limit.
 pub const MAX_DESCRIPTION_CHARS: usize = 4096;
 /// Most entries in a list field of an item (`tool_mocks`, `scorers`).
 pub const MAX_LIST_ENTRIES: usize = 100;
-/// Longest free-text name (an import's file name), in characters.
+/// Longest display name (an import's file name, an experiment or queue name), in
+/// characters. Every display name of RFC 0017 shares this limit.
 pub const MAX_NAME_CHARS: usize = 200;
 /// Longest search text of an [`ItemFilter`], in characters.
 pub const MAX_SEARCH_CHARS: usize = 200;
@@ -408,7 +410,7 @@ impl NewDataset {
     /// # Ok::<(), krusta_core::Error>(())
     /// ```
     pub fn validate(&self) -> Result<()> {
-        check_description(self.description.as_deref())?;
+        check_text("a description", self.description.as_deref())?;
         check_no_schema(
             self.input_schema.as_ref(),
             self.ground_truth_schema.as_ref(),
@@ -466,7 +468,7 @@ impl DatasetPatch {
     /// Checks the description and refuses schemas, as [`NewDataset::validate`].
     pub fn validate(&self) -> Result<()> {
         if let Some(description) = &self.description {
-            check_description(description.as_deref())?;
+            check_text("a description", description.as_deref())?;
         }
         check_no_schema(
             self.input_schema.as_ref().and_then(Option::as_ref),
@@ -842,11 +844,8 @@ impl NewItem {
         if let ItemSource::Import {
             file_name: Some(name),
         } = &self.source
-            && !(1..=MAX_NAME_CHARS).contains(&name.chars().count())
         {
-            return Err(Error::invalid_input(format!(
-                "a file name is 1 to {MAX_NAME_CHARS} characters"
-            )));
+            check_name("a file name", name)?;
         }
         if self.unmocked_tool_policy == Some(UnmockedToolPolicy::Unknown) {
             return Err(Error::invalid_input("unknown unmocked_tool_policy"));
@@ -906,12 +905,8 @@ impl ToolMock {
         }
         match &self.result {
             MockResult::Unknown => Err(Error::invalid_input("unknown mock result type")),
-            MockResult::Error { message } if message.chars().count() > MAX_DESCRIPTION_CHARS => {
-                Err(Error::invalid_input(format!(
-                    "a mock error message is at most {MAX_DESCRIPTION_CHARS} characters"
-                )))
-            }
-            MockResult::Output { .. } | MockResult::Error { .. } => Ok(()),
+            MockResult::Error { message } => check_text("a mock error message", Some(message)),
+            MockResult::Output { .. } => Ok(()),
         }
     }
 }
@@ -1669,10 +1664,24 @@ fn serialized_len(value: &impl Serialize) -> Result<usize> {
     Ok(count.0)
 }
 
-fn check_description(description: Option<&str>) -> Result<()> {
-    if description.is_some_and(|text| text.chars().count() > MAX_DESCRIPTION_CHARS) {
+/// `invalid_input` unless `name` is 1 to [`MAX_NAME_CHARS`] characters. `what` names the
+/// value with its article ("an experiment name"). The one check of every display name.
+pub(crate) fn check_name(what: &str, name: &str) -> Result<()> {
+    if (1..=MAX_NAME_CHARS).contains(&name.chars().count()) {
+        Ok(())
+    } else {
+        Err(Error::invalid_input(format!(
+            "{what} is 1 to {MAX_NAME_CHARS} characters"
+        )))
+    }
+}
+
+/// `invalid_input` when `text` is longer than [`MAX_DESCRIPTION_CHARS`]. `what` names the
+/// value with its article ("a comment"). The one check of every free text.
+pub(crate) fn check_text(what: &str, text: Option<&str>) -> Result<()> {
+    if text.is_some_and(|text| text.chars().count() > MAX_DESCRIPTION_CHARS) {
         return Err(Error::invalid_input(format!(
-            "a description is at most {MAX_DESCRIPTION_CHARS} characters"
+            "{what} is at most {MAX_DESCRIPTION_CHARS} characters"
         )));
     }
     Ok(())
@@ -2248,6 +2257,24 @@ mod tests {
         assert_eq!(err.message(), "upsert[3]: cannot measure the item");
         let source = std::error::Error::source(&err).unwrap();
         assert_eq!(source.to_string(), "internal: cannot measure the item");
+    }
+
+    #[test]
+    fn names_and_texts_share_one_check_each() {
+        assert!(check_name("a queue name", &"n".repeat(MAX_NAME_CHARS)).is_ok());
+        let err = check_name("a queue name", "").unwrap_err();
+        assert_eq!(err.message(), "a queue name is 1 to 200 characters");
+        assert!(check_name("a queue name", &"n".repeat(MAX_NAME_CHARS + 1)).is_err());
+
+        assert!(check_text("a comment", None).is_ok());
+        assert!(check_text("a comment", Some(&"x".repeat(MAX_DESCRIPTION_CHARS))).is_ok());
+        let long = "x".repeat(MAX_DESCRIPTION_CHARS + 1);
+        let err = check_text("a comment", Some(&long)).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        assert_eq!(err.message(), "a comment is at most 4096 characters");
+
+        assert_eq!(crate::feedback::MAX_TEXT_CHARS, MAX_DESCRIPTION_CHARS);
+        assert_eq!(crate::feedback::MAX_QUEUE_NAME_CHARS, MAX_NAME_CHARS);
     }
 
     #[test]

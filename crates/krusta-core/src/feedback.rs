@@ -38,6 +38,7 @@ pub use stats::{
     aggregate_scores,
 };
 
+use crate::dataset::check_text;
 use crate::error::{Error, Result};
 use crate::id::{
     AnnotationQueueId, DatasetItemId, ExperimentId, RunId, ScoreId, ScorerName, TenantId,
@@ -47,8 +48,9 @@ use crate::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
 use crate::time::Timestamp;
 use crate::trace::{SpanId, TraceId};
 
-/// Longest comment, label or free text of a score, in characters.
-pub const MAX_TEXT_CHARS: usize = 4096;
+/// Longest comment, label or free text of a score, in characters: the shared free-text
+/// limit, [`MAX_DESCRIPTION_CHARS`](crate::dataset::MAX_DESCRIPTION_CHARS).
+pub const MAX_TEXT_CHARS: usize = crate::dataset::MAX_DESCRIPTION_CHARS;
 /// Most feedback entries in one `POST /v1/feedback`.
 pub const MAX_FEEDBACK_BATCH: usize = 100;
 /// Most records in one [`ScoreStore::put_scores`](crate::connector::ScoreStore::put_scores),
@@ -143,9 +145,9 @@ impl ScoreRecord {
                 self.id
             )));
         }
-        check_text("comment", self.comment.as_deref())?;
-        check_text("label", self.score.label.as_deref())?;
-        check_text("reason", self.score.reason.as_deref())
+        check_text("a comment", self.comment.as_deref())?;
+        check_text("a label", self.score.label.as_deref())?;
+        check_text("a reason", self.score.reason.as_deref())
     }
 }
 
@@ -607,7 +609,7 @@ impl FeedbackRequest {
         if self.direction == Some(ScoreDirection::Unknown) {
             return Err(Error::invalid_input("unknown score direction"));
         }
-        check_text("comment", self.comment.as_deref())?;
+        check_text("a comment", self.comment.as_deref())?;
         self.score().map(|_| ())
     }
 
@@ -714,7 +716,7 @@ impl FeedbackValue {
                 if text.is_empty() {
                     return Err(Error::invalid_input("a label is not empty"));
                 }
-                check_text("label", Some(text))?;
+                check_text("a label", Some(text))?;
                 label = Some(text.clone());
                 ScoreValue::ONE
             }
@@ -724,7 +726,7 @@ impl FeedbackValue {
                         "text feedback carries its text as the comment: leave `comment` out",
                     ));
                 }
-                check_text("text", Some(text))?;
+                check_text("a text", Some(text))?;
                 comment = Some(text.clone());
                 ScoreValue::ONE
             }
@@ -732,7 +734,7 @@ impl FeedbackValue {
         let mut score = Score::new(name.clone(), value, direction, ScorerKind::Human);
         score.label = label;
         score.details = details;
-        check_text("comment", comment.as_deref())?;
+        check_text("a comment", comment.as_deref())?;
         Ok((score, comment))
     }
 }
@@ -841,7 +843,7 @@ impl ScoreUpdate {
                 ));
             }
             (None, _) => {
-                check_text("comment", self.comment.as_deref())?;
+                check_text("a comment", self.comment.as_deref())?;
                 changed.comment.clone_from(&self.comment);
             }
         }
@@ -849,16 +851,6 @@ impl ScoreUpdate {
         changed.updated_at = now;
         Ok(changed)
     }
-}
-
-/// `invalid_input` when `text` is longer than [`MAX_TEXT_CHARS`].
-fn check_text(what: &str, text: Option<&str>) -> Result<()> {
-    if text.is_some_and(|text| text.chars().count() > MAX_TEXT_CHARS) {
-        return Err(Error::invalid_input(format!(
-            "a {what} is at most {MAX_TEXT_CHARS} characters"
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
