@@ -21,6 +21,7 @@ use krusta_core::runner::{AgentRunner, RunInput};
 use krusta_core::score::{ScoreInput, Scorer};
 use krusta_core::tool::ToolApprovalRequest;
 use krusta_core::{Error, ErrorCode, Result, async_trait};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{EvalTarget, TargetContext, TargetOutput};
@@ -104,7 +105,7 @@ impl EvalTarget for AgentTarget {
 fn item_messages(input: &Value) -> Result<Vec<Message>> {
     match input {
         Value::String(text) => Ok(vec![Message::user(text.clone())]),
-        Value::Array(_) => serde_json::from_value(input.clone()).map_err(|err| {
+        Value::Array(_) => Vec::<Message>::deserialize(input).map_err(|err| {
             Error::invalid_input("the item's input is not a list of messages").with_source(err)
         }),
         _ => Err(Error::invalid_input(
@@ -426,7 +427,7 @@ impl EvalTarget for ScorerTarget {
     }
 
     async fn run(&self, item: &DatasetItem, _ctx: TargetContext) -> Result<TargetOutput> {
-        let input: ScoreInput = serde_json::from_value(item.input.clone()).map_err(|err| {
+        let input = ScoreInput::deserialize(&item.input).map_err(|err| {
             Error::invalid_input("a scorer's item input is a score input").with_source(err)
         })?;
         let result = self.scorer.score(&input).await?;

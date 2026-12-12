@@ -693,3 +693,16 @@ async fn a_tool_result_alone_also_prevents_a_retry() {
     run(target, config, json!("hi")).await;
     assert_eq!(agent.starts.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn item_messages_reads_the_input_in_place() {
+    let list = serde_json::to_value(vec![Message::user("Refund order 7")]).unwrap();
+    let messages = item_messages(&list).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(item_messages(&json!("hi")).unwrap().len(), 1);
+    let err = item_messages(&json!([{"no": "role"}])).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    assert_eq!(err.message(), "the item's input is not a list of messages");
+    let err = item_messages(&json!(7)).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+}
