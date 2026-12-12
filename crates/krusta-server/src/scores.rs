@@ -38,7 +38,7 @@ use serde::Deserialize;
 use crate::access::{owned_trace, require_tenant_owner, tenant_owner_only};
 use crate::auth::CallerContext;
 use crate::error::ApiError;
-use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
+use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, PageQuery, default_limit, id, page};
 use crate::state::ServerState;
 use crate::traces::timed;
 
@@ -273,13 +273,6 @@ async fn keep_run(
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct PageQuery {
-    #[serde(default = "default_limit")]
-    limit: u32,
-    cursor: Option<String>,
-}
-
 /// A page of `filter` for `context`, or an empty one when it may see nothing.
 async fn visible_page(
     store: &dyn ScoreStore,
@@ -304,7 +297,7 @@ async fn run_scores(
     ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<ScoreRecord>>> {
     let run_id: RunId = id(run_id)?;
-    let page = page(query.limit, query.cursor)?;
+    let page = query.page()?;
     let (store, tenant) = scores(&state, &context)?;
     // A tenant owner sees the scores of every run of the tenant, as it does every trace
     // (RFC 0013); any other caller only those of the runs it may read (RFC 0006).
@@ -334,7 +327,7 @@ async fn trace_scores(
     ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<ScoreRecord>>> {
     let trace_id: TraceId = id(trace_id)?;
-    let page = page(query.limit, query.cursor)?;
+    let page = query.page()?;
     let (store, tenant) = scores(&state, &context)?;
     // A tenant owner may read every trace of the tenant (RFC 0013), so only other callers
     // need the trace store to check theirs.

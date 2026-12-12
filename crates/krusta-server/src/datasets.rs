@@ -26,7 +26,7 @@ use serde::Deserialize;
 use crate::access::{require_tenant_owner, tenant_owner_only};
 use crate::auth::CallerContext;
 use crate::error::ApiError;
-use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
+use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, PageQuery, default_limit, id, page};
 use crate::state::ServerState;
 
 mod snapshot;
@@ -84,20 +84,13 @@ fn datasets(
     Ok((Arc::clone(store), context.caller.scope.tenant_id.clone()))
 }
 
-#[derive(Deserialize)]
-struct PageQuery {
-    #[serde(default = "default_limit")]
-    limit: u32,
-    cursor: Option<String>,
-}
-
 async fn list_datasets(
     State(state): State<ServerState>,
     CallerContext(context): CallerContext,
     ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<Dataset>>> {
     let (store, tenant) = datasets(&state, &context)?;
-    let page = page(query.limit, query.cursor)?;
+    let page = query.page()?;
     Ok(Json(store.list_datasets(&tenant, &page).await?))
 }
 
@@ -157,7 +150,7 @@ async fn list_versions(
 ) -> ApiResult<Json<Page<VersionInfo>>> {
     let (store, tenant) = datasets(&state, &context)?;
     let dataset_id: DatasetId = id(dataset_id)?;
-    let page = page(query.limit, query.cursor)?;
+    let page = query.page()?;
     Ok(Json(
         store.list_versions(&tenant, &dataset_id, &page).await?,
     ))
@@ -240,7 +233,7 @@ async fn item_history(
     let (store, tenant) = datasets(&state, &context)?;
     let dataset_id: DatasetId = id(dataset_id)?;
     let item_id: DatasetItemId = id(item_id)?;
-    let page = page(query.limit, query.cursor)?;
+    let page = query.page()?;
     let history = store
         .item_history(&tenant, &dataset_id, &item_id, &page)
         .await?;

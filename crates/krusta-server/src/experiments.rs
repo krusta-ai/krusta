@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use crate::access::{require_tenant_owner, tenant_owner_only};
 use crate::auth::CallerContext;
 use crate::error::ApiError;
-use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
+use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, PageQuery, default_limit, id, page};
 use crate::state::ServerState;
 
 mod events;
@@ -241,13 +241,6 @@ fn deleting_worker(tenant: &TenantId, experiment_id: &ExperimentId) -> ApiResult
         .map_err(|err| ApiError(Error::internal("invalid delete worker id").with_source(err)))
 }
 
-#[derive(Deserialize)]
-struct PageQuery {
-    #[serde(default = "default_limit")]
-    limit: u32,
-    cursor: Option<String>,
-}
-
 /// The results of the experiment's items, by item id, each with its scores. An unknown
 /// experiment is `not_found`.
 async fn list_item_results(
@@ -258,7 +251,7 @@ async fn list_item_results(
 ) -> ApiResult<Json<Page<ItemResult>>> {
     let (store, tenant) = experiments(&state, &context)?;
     let experiment_id: ExperimentId = id(experiment_id)?;
-    let page = page(query.limit, query.cursor)?;
+    let page = query.page()?;
     // The store answers an empty page for an unknown experiment.
     read(store.as_ref(), &tenant, &experiment_id).await?;
     Ok(Json(
