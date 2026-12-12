@@ -521,9 +521,9 @@ impl ExperimentStore for PostgresStore {
             )
             .await
             .map_err(db_error)?;
-        let rows = rows.iter().map(stored_result).collect::<Result<Vec<_>>>()?;
-        drop(client);
-        let rows = decode_results(rows).await?;
+        let stored = rows.iter().map(stored_result).collect::<Result<Vec<_>>>()?;
+        drop((rows, client));
+        let rows = decode_results(stored).await?;
         let (items, next_cursor) = page.split_overfetch(rows, |last| last.item_id.to_string());
         Ok(Page { items, next_cursor })
     }
@@ -552,9 +552,9 @@ impl ExperimentStore for PostgresStore {
             )
             .await
             .map_err(db_error)?;
-        let rows = rows.iter().map(stored_result).collect::<Result<Vec<_>>>()?;
-        drop(client);
-        decode_results(rows).await
+        let stored = rows.iter().map(stored_result).collect::<Result<Vec<_>>>()?;
+        drop((rows, client));
+        decode_results(stored).await
     }
 
     async fn purge_item_results(

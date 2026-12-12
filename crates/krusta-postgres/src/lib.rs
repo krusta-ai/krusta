@@ -553,7 +553,6 @@ fn pool_error(err: PoolError) -> Error {
     }
 }
 
-/// Reads column `idx` of `row`.
 /// Runs CPU-heavy work (decoding stored JSON, building records) on the blocking thread
 /// pool, off the runtime (AGENTS.md rule 13).
 async fn blocking<T: Send + 'static>(
@@ -564,6 +563,7 @@ async fn blocking<T: Send + 'static>(
         .map_err(|err| Error::internal("work on the blocking pool failed").with_source(err))?
 }
 
+/// Reads column `idx` of `row`.
 fn get<'a, T: FromSql<'a>>(row: &'a Row, idx: usize) -> Result<T> {
     row.try_get(idx).map_err(Error::backend)
 }
