@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use krusta_core::connector::DatasetStore;
 use krusta_core::dataset::{
     Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
-    NewDataset, NewItem, PurgedSources, VersionInfo, at_item, check_import, check_totals,
-    item_cursor, name_cursor, version_cursor,
+    NewDataset, NewItem, PurgedSources, VersionInfo, at_item, check_import, check_import_len,
+    check_totals, item_cursor, name_cursor, version_cursor,
 };
 use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
 use krusta_core::page::{Page, PageRequest};
@@ -477,6 +477,7 @@ impl DatasetStore for SqliteStore {
         dataset: &DatasetId,
         items: &[NewItem],
     ) -> Result<DatasetVersion> {
+        check_import_len(items.len())?;
         let (tenant, dataset, items) = (tenant.clone(), dataset.clone(), items.to_vec());
         self.write(move |tx| {
             let stored = require(tx, &tenant, &dataset)?;

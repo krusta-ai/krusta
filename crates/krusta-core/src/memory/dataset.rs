@@ -11,8 +11,8 @@ use super::lock;
 use crate::connector::DatasetStore;
 use crate::dataset::{
     Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
-    NewDataset, NewItem, PurgedSources, VersionInfo, check_import, check_totals, item_cursor,
-    name_cursor, version_cursor,
+    NewDataset, NewItem, PurgedSources, VersionInfo, at_item, check_import, check_totals,
+    item_cursor, name_cursor, version_cursor,
 };
 use crate::error::{Error, Result};
 use crate::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
@@ -115,9 +115,9 @@ struct Built {
 /// recomputes counts and sizes under the lock, so they need no gate. A write builds and
 /// sizes its items without holding the data lock, then applies them under it, so reads are
 /// not blocked while a large write is built. Reads scan the items of one dataset under the
-/// lock, which [`MAX_ITEMS`](crate::dataset::MAX_ITEMS) bounds. `krusta-core` has no runtime, so that work runs on the
-/// calling task: this store is for development and tests, and the SQL backends move it to
-/// `spawn_blocking`.
+/// lock, which [`MAX_ITEMS`](crate::dataset::MAX_ITEMS) bounds. `krusta-core` has no
+/// runtime, so that work runs on the calling task: this store is for development and tests,
+/// and the SQL backends move it to `spawn_blocking`.
 ///
 /// ```
 /// use krusta_core::connector::DatasetStore;
@@ -172,10 +172,7 @@ impl MemoryDatasetStore {
             .iter()
             .enumerate()
             .map(|(index, new)| {
-                let at = |err: Error| {
-                    Error::new(err.code(), format!("item {index}: {}", err.message()))
-                        .with_source(err)
-                };
+                let at = |err| at_item(index, err);
                 let update = new.id.is_some() && !keep_ids;
                 let id = new.id.clone().unwrap_or_else(DatasetItemId::generate);
                 let item = DatasetItem::from_new(new.clone(), id, dataset.clone(), version, now)

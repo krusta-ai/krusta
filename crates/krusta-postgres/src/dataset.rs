@@ -19,8 +19,8 @@ use deadpool_postgres::Transaction;
 use krusta_core::connector::DatasetStore;
 use krusta_core::dataset::{
     Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
-    NewDataset, NewItem, PurgedSources, VersionInfo, at_item, check_import, check_totals,
-    item_cursor, name_cursor, version_cursor,
+    NewDataset, NewItem, PurgedSources, VersionInfo, at_item, check_import, check_import_len,
+    check_totals, item_cursor, name_cursor, version_cursor,
 };
 use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
 use krusta_core::page::{Page, PageRequest};
@@ -623,6 +623,7 @@ impl DatasetStore for PostgresStore {
                     "dataset `{dataset}` already has a version"
                 )));
             }
+            check_import_len(items.len())?;
             let version = DatasetVersion::FIRST;
             let now = Timestamp::now();
             let id = dataset.clone();

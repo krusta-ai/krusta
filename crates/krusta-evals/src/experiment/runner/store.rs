@@ -69,15 +69,7 @@ impl Stores {
             .get_dataset(tenant, &inner.dataset_id)
             .await?
             .ok_or_else(|| Error::not_found("dataset", &inner.dataset_id))?;
-        if dataset
-            .latest_version
-            .is_none_or(|latest| latest < inner.dataset_version)
-        {
-            return Err(Error::invalid_input(format!(
-                "dataset `{}` has no version {}",
-                inner.dataset_id, inner.dataset_version
-            )));
-        }
+        dataset.resolve_version(Some(inner.dataset_version))?;
         Ok(())
     }
 }
