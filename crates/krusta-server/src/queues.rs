@@ -39,7 +39,7 @@ use serde::Deserialize;
 use crate::access::{require_tenant_owner, tenant_owner_only};
 use crate::auth::CallerContext;
 use crate::error::ApiError;
-use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
+use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, PageQuery, default_limit, id, page};
 use crate::scores::author;
 use crate::state::ServerState;
 
@@ -83,20 +83,13 @@ fn queues(
     Ok((Arc::clone(store), context.caller.scope.tenant_id.clone()))
 }
 
-#[derive(Deserialize)]
-struct PageQuery {
-    #[serde(default = "default_limit")]
-    limit: u32,
-    cursor: Option<String>,
-}
-
 async fn list_queues(
     State(state): State<ServerState>,
     CallerContext(context): CallerContext,
     ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<AnnotationQueue>>> {
     let (store, tenant) = queues(&state, &context)?;
-    let page = page(query.limit, query.cursor)?;
+    let page = query.page()?;
     Ok(Json(store.list_queues(&tenant, &page).await?))
 }
 

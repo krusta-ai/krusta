@@ -349,11 +349,22 @@ async fn list_runs(
     Ok(Json(runs))
 }
 
+/// The query of a listing that takes only a page: `limit` (default
+/// [`DEFAULT_QUERY_LIMIT`](krusta_core::observe::DEFAULT_QUERY_LIMIT)) and `cursor`. Queries
+/// with more fields declare `limit` and `cursor` themselves and call [`page`]: the query
+/// string decoder cannot read numbers through `#[serde(flatten)]`.
 #[derive(Deserialize)]
-struct PageQuery {
+pub(crate) struct PageQuery {
     #[serde(default = "default_limit")]
     limit: u32,
     cursor: Option<String>,
+}
+
+impl PageQuery {
+    /// The page, or `invalid_input` for a `limit` out of range.
+    pub(crate) fn page(self) -> ApiResult<PageRequest> {
+        page(self.limit, self.cursor)
+    }
 }
 
 /// The query of `GET /v1/traces`: conditions on the root span of each trace (RFC 0013,
@@ -458,7 +469,7 @@ async fn list_messages(
     ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<Message>>> {
     let thread_id: ThreadId = id(thread_id)?;
-    let page = page(query.limit, query.cursor)?;
+    let page = query.page()?;
     let store = state.scoped(&context.caller);
     if access::owned_thread(&store, &thread_id, &context)
         .await?
