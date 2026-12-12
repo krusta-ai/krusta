@@ -688,6 +688,8 @@ impl DatasetStore for PostgresStore {
             let at = int(at.get())?;
             let mut last = after.map(|id| id.as_str().to_owned()).unwrap_or_default();
             let mut items = Vec::new();
+            // Prepared once for the whole search, and handed to each batch's decode.
+            let mut search = filter.matcher();
             // Items in id order with the revision in force at `at`, read in batches;
             // the filter runs in Rust until a page and one more item match.
             loop {
@@ -714,21 +716,21 @@ impl DatasetStore for PostgresStore {
                     records.push(get::<String>(row, 1)?);
                 }
                 let wanted = limit + 1 - items.len();
-                let filter = filter.clone();
-                let matched = blocking(move || {
+                let (matched, used) = blocking(move || {
                     let mut matched = Vec::new();
                     for record in records {
                         let item = decode_item(&record)?;
-                        if filter.matches(&item) {
+                        if search.matches(&item) {
                             matched.push(item);
                             if matched.len() == wanted {
                                 break;
                             }
                         }
                     }
-                    Ok(matched)
+                    Ok((matched, search))
                 })
                 .await?;
+                search = used;
                 items.extend(matched);
                 if items.len() > limit {
                     return Ok(items);

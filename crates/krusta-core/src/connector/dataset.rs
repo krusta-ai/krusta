@@ -121,8 +121,8 @@ pub trait DatasetStore: Send + Sync {
     ) -> Result<Option<DatasetItem>>;
 
     /// The items as of `version` (latest when `None`) that match `filter` (after
-    /// [`ItemFilter::validate`]; [`ItemFilter::matches`] is the reference), by item id in
-    /// byte order.
+    /// [`ItemFilter::validate`]; [`ItemFilter::matches`] is the reference, and
+    /// [`ItemFilter::matcher`] runs it over many items), by item id in byte order.
     async fn list_items(
         &self,
         tenant: &TenantId,

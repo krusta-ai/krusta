@@ -1,7 +1,10 @@
 //! Cost of dataset item search (`ItemFilter::matches`), which every backend runs over
 //! the items it reads: a search that matches nothing scans every string of every item.
 //!
-//! - `no_match`: 10 000 items with a few short strings each, and a short needle.
+//! - `no_match`: 10 000 items with a few short strings each, and a short needle, through
+//!   `ItemFilter::matches` (the needle prepared per item).
+//! - `no_match_prepared`: the same search through one `ItemFilter::matcher`, as the stores
+//!   run it.
 //! - `long_value`: one item holding a 900 kB string, and a short needle.
 //! - `worst_case`: one 900 kB string of `a`, and the longest needle (`a` x 199, then `b`).
 //!
@@ -43,6 +46,15 @@ fn search(c: &mut Criterion) {
             items
                 .iter()
                 .filter(|i| filter.matches(black_box(i)))
+                .count()
+        });
+    });
+    c.bench_function("no_match_prepared", |b| {
+        b.iter(|| {
+            let mut matcher = filter.matcher();
+            items
+                .iter()
+                .filter(|i| matcher.matches(black_box(i)))
                 .count()
         });
     });

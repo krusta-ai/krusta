@@ -562,11 +562,12 @@ impl DatasetStore for SqliteStore {
                     ])
                     .map_err(Error::backend)?;
                 let mut items = Vec::new();
+                let mut matcher = filter.matcher();
                 while items.len() <= limit
                     && let Some(row) = rows.next().map_err(Error::backend)?
                 {
                     let item = revision_item(&get::<String>(row, 0)?)?;
-                    if filter.matches(&item) {
+                    if matcher.matches(&item) {
                         items.push(item);
                     }
                 }
