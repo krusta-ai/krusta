@@ -34,7 +34,7 @@ use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::{Json, ToSql};
 
-use crate::{PostgresStore, blocking, db_error, get, pool_error};
+use crate::{PAGE_BYTES, PostgresStore, blocking, db_error, get, pool_error};
 
 /// The server's clock in milliseconds, as leases use it.
 const NOW: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::BIGINT";
@@ -507,16 +507,29 @@ impl ExperimentStore for PostgresStore {
         let cursor = page.cursor.as_deref().map(item_cursor).transpose()?;
         let after = cursor.as_ref().map_or("", DatasetItemId::as_str);
         let client = self.pool().get().await.map_err(pool_error)?;
+        // The page and one more, cut where the records and outputs pass the byte budget.
         let rows = client
             .query(
-                "SELECT record::text, output::text, seq FROM krusta_experiment_results \
-                 WHERE tenant_id = $1 AND experiment_id = $2 AND item_id > $3 \
-                 ORDER BY item_id LIMIT $4",
+                "SELECT record, output, seq FROM ( \
+                   SELECT record, output, seq, item_id, size, \
+                          SUM(size) OVER w AS upto, ROW_NUMBER() OVER w AS n \
+                   FROM (SELECT item_id, record, output, seq, \
+                                octet_length(record) + COALESCE(octet_length(output), 0) \
+                                  AS size \
+                         FROM (SELECT item_id, record::text AS record, \
+                                      output::text AS output, seq \
+                               FROM krusta_experiment_results \
+                               WHERE tenant_id = $1 AND experiment_id = $2 \
+                                 AND item_id > $3 \
+                               ORDER BY item_id LIMIT $4) l) m \
+                   WINDOW w AS (ORDER BY item_id ROWS UNBOUNDED PRECEDING)) s \
+                 WHERE upto - size <= $5 OR n <= 2 ORDER BY item_id",
                 &[
                     &tenant.as_str(),
                     &experiment.as_str(),
                     &after,
                     &page.limit_plus_one(),
+                    &PAGE_BYTES,
                 ],
             )
             .await

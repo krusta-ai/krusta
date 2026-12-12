@@ -563,6 +563,17 @@ async fn blocking<T: Send + 'static>(
         .map_err(|err| Error::internal("work on the blocking pool failed").with_source(err))?
 }
 
+/// [`MAX_PAGE_BYTES`](krusta_core::page::MAX_PAGE_BYTES) as a SQL parameter. Queries of
+/// large records keep a row only while the rows before it fit in this budget, or among
+/// the first two (so an oversized first row still gets a next cursor): the same rows a
+/// reader that stops at the budget would see, so the database sends no more.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "8 MiB fits in i64; the assertion below keeps it so"
+)]
+const PAGE_BYTES: i64 = krusta_core::page::MAX_PAGE_BYTES as i64;
+const _: () = assert!(PAGE_BYTES > 0);
+
 /// Reads column `idx` of `row`.
 fn get<'a, T: FromSql<'a>>(row: &'a Row, idx: usize) -> Result<T> {
     row.try_get(idx).map_err(Error::backend)
