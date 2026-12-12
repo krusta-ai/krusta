@@ -543,6 +543,54 @@ mod tests {
         assert!(std::error::Error::source(&err).is_some());
     }
 
+    /// A score whose source a newer version wrote groups as `null` by source, as the
+    /// reference aggregation in `krusta-core` does (`ScoreStore` contract).
+    #[tokio::test]
+    async fn an_unknown_source_groups_as_null() {
+        use krusta_core::feedback::{ScoreAggregateQuery, ScoreDimension, ScoreMeasure};
+        use krusta_core::observe::GroupValue;
+
+        let store = SqliteStore::in_memory().unwrap();
+        let tenant = TenantId::local();
+        let records = [record(&tenant, "run_a", 10), record(&tenant, "run_b", 20)];
+        store.put_scores(&tenant, &records).await.unwrap();
+        let later = records[1].id.clone();
+        store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE krusta_scores SET source = 'later', \
+                     record = json_set(record, '$.source', json('{\"type\":\"later\"}')) \
+                     WHERE id = ?1",
+                    [later.as_str()],
+                )
+                .map_err(Error::backend)
+            })
+            .await
+            .unwrap();
+        let mut range = ScoreFilter::default();
+        range.from = Some(Timestamp(0));
+        range.to = Some(Timestamp(1_000));
+        let query = ScoreAggregateQuery::new(range, vec![ScoreMeasure::Count])
+            .and_then(|q| q.with_group_by(vec![ScoreDimension::Source]))
+            .unwrap();
+        let stats = store.score_stats(&tenant, &query).await.unwrap();
+        let groups: Vec<_> = stats
+            .rows
+            .iter()
+            .map(|row| (row.group.clone(), row.values.clone()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (
+                    vec![Some(GroupValue::String("online".into()))],
+                    vec![Some(1.0)]
+                ),
+                (vec![None], vec![Some(1.0)]),
+            ]
+        );
+    }
+
     /// A store with one queue and one entry whose status (`skipped`) a newer version wrote.
     async fn queue_with_a_skipped_entry() -> (SqliteStore, TenantId, AnnotationQueue, TraceId) {
         use krusta_core::feedback::{CreateQueueRequest, RubricField, RubricKind};

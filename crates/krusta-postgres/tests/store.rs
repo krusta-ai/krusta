@@ -2286,3 +2286,79 @@ async fn number_groups_ignore_extra_float_digits() {
     store.pool().close();
     db.drop().await;
 }
+
+/// A score whose source a newer version wrote groups as `null` by source, as the
+/// reference aggregation in `krusta-core` does (`ScoreStore` contract).
+#[tokio::test]
+async fn an_unknown_score_source_groups_as_null() {
+    use krusta_core::connector::ScoreStore;
+    use krusta_core::feedback::{
+        ScoreAggregateQuery, ScoreDimension, ScoreFilter, ScoreMeasure, ScoreRecord, ScoreSource,
+        ScoreTarget,
+    };
+    use krusta_core::id::ScorerName;
+    use krusta_core::observe::GroupValue;
+    use krusta_core::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    let record = |run: &str, at: i64| {
+        let graded = Score::new(
+            ScorerName::try_from("relevance").unwrap(),
+            ScoreValue::try_from(0.5).unwrap(),
+            ScoreDirection::HigherIsBetter,
+            ScorerKind::Code,
+        );
+        let target = ScoreTarget::Run {
+            run_id: RunId::try_from(run).unwrap(),
+        };
+        ScoreRecord::new(
+            tenant.clone(),
+            target,
+            ScoreSource::Online,
+            graded,
+            None,
+            Timestamp(at),
+        )
+        .unwrap()
+    };
+    let records = [record("run_a", 10), record("run_b", 20)];
+    store.put_scores(&tenant, &records).await.unwrap();
+    let client = db.pool.get().await.unwrap();
+    client
+        .execute(
+            "UPDATE krusta_scores SET source = 'later', \
+             record = jsonb_set(record::jsonb, '{source}', '{\"type\": \"later\"}')::json \
+             WHERE id = $1",
+            &[&records[1].id.as_str()],
+        )
+        .await
+        .unwrap();
+
+    let mut range = ScoreFilter::default();
+    range.from = Some(Timestamp(0));
+    range.to = Some(Timestamp(1_000));
+    let query = ScoreAggregateQuery::new(range, vec![ScoreMeasure::Count])
+        .and_then(|q| q.with_group_by(vec![ScoreDimension::Source]))
+        .unwrap();
+    let stats = store.score_stats(&tenant, &query).await.unwrap();
+    let groups: Vec<_> = stats
+        .rows
+        .iter()
+        .map(|row| (row.group.clone(), row.values.clone()))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (
+                vec![Some(GroupValue::String("online".into()))],
+                vec![Some(1.0)]
+            ),
+            (vec![None], vec![Some(1.0)]),
+        ]
+    );
+    db.drop().await;
+}

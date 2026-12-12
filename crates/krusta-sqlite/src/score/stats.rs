@@ -11,7 +11,9 @@
 //! The scorer, source and author are columns; the label and the value are read from the
 //! stored record. `d0`, `d1`, ... order groups tied on the first measure, bytewise.
 
-use krusta_core::feedback::{ScoreAggregateQuery, ScoreDimension, ScoreMeasure};
+use std::borrow::Cow;
+
+use krusta_core::feedback::{ScoreAggregateQuery, ScoreDimension, ScoreMeasure, ScoreSourceKind};
 use krusta_core::id::TenantId;
 use krusta_core::observe::sql::{Pass, aggregate_scores_in_passes};
 use krusta_core::observe::{AggregateResult, NumericAgg};
@@ -22,13 +24,14 @@ use crate::SqliteStore;
 use crate::trace::Sql;
 use crate::trace::aggregate::{finish, run};
 
-/// The stored value of a dimension, `NULL` when the record has none.
-fn dimension(dimension: ScoreDimension) -> Result<&'static str> {
+/// The stored value of a dimension, `NULL` when the record has none (or, for the
+/// source, when this version does not know it).
+fn dimension(dimension: ScoreDimension) -> Result<Cow<'static, str>> {
     Ok(match dimension {
-        ScoreDimension::Scorer => "scorer",
-        ScoreDimension::Source => "source",
-        ScoreDimension::Label => "json_extract(record, '$.score.label')",
-        ScoreDimension::Author => "author",
+        ScoreDimension::Scorer => "scorer".into(),
+        ScoreDimension::Source => ScoreSourceKind::known_or_null("source").into(),
+        ScoreDimension::Label => "json_extract(record, '$.score.label')".into(),
+        ScoreDimension::Author => "author".into(),
         _ => return Err(unknown("dimension")),
     })
 }

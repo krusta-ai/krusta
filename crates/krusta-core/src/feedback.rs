@@ -292,6 +292,47 @@ pub enum ScoreSourceKind {
 }
 
 impl ScoreSourceKind {
+    /// Every kind this version knows, in declaration order. SQL stores build their list of
+    /// known source names from it, so a record written by a newer version (a source this
+    /// version does not know) is told apart without a list that can drift.
+    ///
+    /// ```
+    /// use krusta_core::feedback::ScoreSourceKind;
+    ///
+    /// assert!(ScoreSourceKind::ALL.contains(&ScoreSourceKind::Feedback));
+    /// ```
+    pub const ALL: [Self; 4] = [
+        Self::Experiment,
+        Self::Online,
+        Self::Feedback,
+        Self::Annotation,
+    ];
+
+    /// `source IN ('experiment', ...)` over [`ALL`](Self::ALL)'s wire names, then the
+    /// column itself, else `NULL`: the SQL expression a store groups the `source`
+    /// dimension by, so an unknown source groups as `null` (`ScoreStore` contract). The
+    /// names are this crate's constants, never input.
+    ///
+    /// ```
+    /// use krusta_core::feedback::ScoreSourceKind;
+    ///
+    /// assert_eq!(
+    ///     ScoreSourceKind::known_or_null("source"),
+    ///     "CASE WHEN source IN ('experiment', 'online', 'feedback', 'annotation') \
+    ///      THEN source END"
+    /// );
+    /// ```
+    pub fn known_or_null(column: &str) -> String {
+        let names: Vec<String> = Self::ALL
+            .iter()
+            .map(|kind| format!("'{}'", kind.as_str()))
+            .collect();
+        format!(
+            "CASE WHEN {column} IN ({}) THEN {column} END",
+            names.join(", ")
+        )
+    }
+
     /// The wire name (`experiment`, `online`, `feedback`, `annotation`), for stores that
     /// keep the kind in a column.
     ///
@@ -856,6 +897,20 @@ impl ScoreUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_source_kind_is_in_all() {
+        // A new kind fails to compile here until it is added to `ALL`.
+        for kind in ScoreSourceKind::ALL {
+            match kind {
+                ScoreSourceKind::Experiment
+                | ScoreSourceKind::Online
+                | ScoreSourceKind::Feedback
+                | ScoreSourceKind::Annotation => {}
+            }
+        }
+        assert_eq!(ScoreSourceKind::ALL.len(), 4);
+    }
 
     fn name(name: &str) -> ScorerName {
         ScorerName::try_from(name).unwrap()
