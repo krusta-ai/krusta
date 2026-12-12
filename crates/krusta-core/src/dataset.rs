@@ -315,8 +315,9 @@ pub fn check_import(items: &[NewItem]) -> Result<()> {
 
 /// The cheap part of [`check_import`]: an import of `len` items holds at most
 /// [`MAX_ITEMS`]. A store that copies the items before it runs [`check_import`] (to move
-/// the work off the runtime) calls this first, so an oversized import is rejected before
-/// anything is copied. `invalid_input` when it is too long.
+/// the work off the runtime) calls this first, after the `not_found` and `conflict`
+/// checks, so an oversized import is rejected before anything is copied. `invalid_input`
+/// when it is too long.
 ///
 /// ```
 /// use krusta_core::dataset::{MAX_ITEMS, check_import_len};
@@ -2267,7 +2268,7 @@ mod tests {
     }
 
     #[test]
-    fn an_import_longer_than_the_limit_is_rejected_before_any_item_check() {
+    fn import_length_allows_the_limit_and_rejects_one_more() {
         let max = usize::try_from(MAX_ITEMS).unwrap();
         assert!(check_import_len(max).is_ok());
         let err = check_import_len(max + 1).unwrap_err();

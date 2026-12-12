@@ -658,6 +658,16 @@ async fn item_limit_is_invalid_input(store: impl DatasetStore) {
         code(store.import_items(&t, &other.id, &items).await),
         ErrorCode::InvalidInput
     );
+    assert_eq!(
+        code(store.import_items(&t, &dataset.id, &items).await),
+        ErrorCode::Conflict,
+        "a dataset with a version answers conflict before the item limit"
+    );
+    assert_eq!(
+        code(store.import_items(&t, &DatasetId::generate(), &items).await),
+        ErrorCode::NotFound,
+        "a missing dataset answers not_found before the item limit"
+    );
 }
 
 async fn byte_limit_is_invalid_input(store: impl DatasetStore) {
