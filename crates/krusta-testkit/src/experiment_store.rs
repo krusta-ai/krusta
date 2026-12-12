@@ -19,11 +19,13 @@
 
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
+
 use krusta_core::ErrorCode;
 use krusta_core::Result;
 use krusta_core::claim::ClaimTtl;
 use krusta_core::connector::ExperimentStore;
-use krusta_core::dataset::DatasetVersion;
+use krusta_core::dataset::{DatasetVersion, MAX_PURGED_TRACE_IDS};
 use krusta_core::experiment::{
     CreateExperimentRequest, Experiment, ExperimentClaimOutcome, ExperimentError, ExperimentStatus,
     ExperimentSummary, ExperimentTarget, ItemResult, ItemStatus, MAX_EXPERIMENT_BATCH,
@@ -62,6 +64,7 @@ where
     item_results_since_reads_by_seq(make()).await;
     delete_removes_results(make()).await;
     purge_keeps_trace_ids_in_a_tombstone(make()).await;
+    purged_trace_ids_stop_at_the_cap(make()).await;
     leases_are_all_or_nothing(make(), &wait).await;
     lapsed_experiments_span_tenants(make(), &wait).await;
     lapsed_limits_are_checked(make()).await;
@@ -779,6 +782,59 @@ async fn purge(store: &impl ExperimentStore, tenant: &TenantId, ds: &str, id: &s
         .map(ToString::to_string)
         .map(|hex| u128::from_str_radix(&hex, 16).expect("a hex trace id"))
         .collect()
+}
+
+/// `MAX_PURGED_TRACE_IDS + 1` results of one item, each in its own experiment with its own
+/// trace: the purge returns the first `MAX_PURGED_TRACE_IDS` trace ids and sets
+/// `truncated` (RFC 0017). Calls run [`CONCURRENCY`] at a time to keep it fast.
+async fn purged_trace_ids_stop_at_the_cap(store: impl ExperimentStore) {
+    const CONCURRENCY: usize = 32;
+    let t = tenant("experiment-purge-cap");
+    let count = MAX_PURGED_TRACE_IDS + 1;
+    let ids: Vec<String> = (0..count).map(|n| format!("exp_{n:05}")).collect();
+    stream::iter(ids.iter().enumerate())
+        .for_each_concurrent(CONCURRENCY, |(n, id)| {
+            let (store, t) = (&store, &t);
+            async move {
+                create_running(store, &experiment(t, id, "ds_1", 1_000)).await;
+                let trace = u128::try_from(n).expect("fits") + 1;
+                store
+                    .put_item_result(t, &result(id, "item_1", Some(trace)))
+                    .await
+                    .expect("put");
+            }
+        })
+        .await;
+
+    let purged = store
+        .purge_item_results(&t, &dataset("ds_1"), &item("item_1"))
+        .await
+        .expect("purge_item_results");
+    assert!(purged.truncated, "one trace id past the cap");
+    assert_eq!(purged.trace_ids.len(), MAX_PURGED_TRACE_IDS);
+    let first = purged.trace_ids.first().map(ToString::to_string);
+    assert_eq!(
+        first,
+        Some(TraceId::from_u128(1).to_string()),
+        "the lowest ids, sorted"
+    );
+
+    store
+        .drop_purge_tombstones(&t, &dataset("ds_1"), &item("item_1"))
+        .await
+        .expect("drop");
+    stream::iter(&ids)
+        .for_each_concurrent(CONCURRENCY, |id| {
+            let store = &store;
+            let t = &t;
+            async move {
+                store
+                    .delete_experiment(t, &experiment_id(id))
+                    .await
+                    .expect("delete");
+            }
+        })
+        .await;
 }
 
 #[expect(
