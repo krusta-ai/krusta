@@ -12,14 +12,14 @@
 //! [`ItemFilter::matches`] over the items in id order, so it gives exactly the answer of
 //! every other backend.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use deadpool_postgres::Transaction;
 use krusta_core::connector::DatasetStore;
 use krusta_core::dataset::{
     Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
-    MAX_DATASET_ITEM_BYTES, MAX_ITEMS, NewDataset, NewItem, PurgedSources, VersionInfo,
+    NewDataset, NewItem, PurgedSources, VersionInfo, at_item, check_import, check_totals,
     item_cursor, name_cursor, version_cursor,
 };
 use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
@@ -76,11 +76,6 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await.map_err(|err| {
         Error::internal("dataset work on the blocking pool failed").with_source(err)
     })?
-}
-
-/// Keeps the code of `err` and names the item's index.
-fn at_index(index: usize, err: Error) -> Error {
-    Error::new(err.code(), format!("item {index}: {}", err.message())).with_source(err)
 }
 
 /// The item of a stored revision, read as text; text that does not decode, or a revision
@@ -160,20 +155,6 @@ async fn save_dataset(tx: &Transaction<'_>, stored: &Stored) -> Result<()> {
     .await
     .map_err(|err| unique_error(err, "a dataset with this name exists"))?;
     Ok(())
-}
-
-/// The version a read of `requested` resolves to; `Ok(None)` for the latest version of a
-/// dataset with none yet.
-fn resolve(dataset: &Dataset, requested: Option<DatasetVersion>) -> Result<Option<DatasetVersion>> {
-    let latest = dataset.latest_version;
-    match requested {
-        None => Ok(latest),
-        Some(v) if latest.is_some_and(|latest| v <= latest) => Ok(Some(v)),
-        Some(v) => Err(Error::invalid_input(format!(
-            "dataset `{}` has no version {v}",
-            dataset.id
-        ))),
-    }
 }
 
 /// Whether the item has a row, and whether it is hidden.
@@ -259,7 +240,7 @@ fn build(
         .into_iter()
         .enumerate()
         .map(|(index, new)| {
-            let at = |err| at_index(index, err);
+            let at = |err| at_item(index, err);
             let update = new.id.is_some() && !keep_ids;
             let id = new.id.clone().unwrap_or_else(DatasetItemId::generate);
             let item = DatasetItem::from_new(new, id.clone(), dataset.clone(), version, now)
@@ -403,16 +384,7 @@ async fn apply(
         bytes = bytes.saturating_sub(*old);
         items = items.saturating_sub(1);
     }
-    if items > MAX_ITEMS {
-        return Err(Error::invalid_input(format!(
-            "a dataset holds at most {MAX_ITEMS} items"
-        )));
-    }
-    if bytes > MAX_DATASET_ITEM_BYTES {
-        return Err(Error::invalid_input(format!(
-            "a dataset holds at most {MAX_DATASET_ITEM_BYTES} bytes of items"
-        )));
-    }
+    check_totals(items, bytes)?;
 
     insert_items(tx, &tenant, &dataset, &created).await?;
     let deleted = serde_json::to_string(&ItemRevision::deleted(version))
@@ -651,27 +623,12 @@ impl DatasetStore for PostgresStore {
                     "dataset `{dataset}` already has a version"
                 )));
             }
-            if u64::try_from(items.len()).unwrap_or(u64::MAX) > MAX_ITEMS {
-                return Err(Error::invalid_input(format!(
-                    "an import holds at most {MAX_ITEMS} items"
-                )));
-            }
             let version = DatasetVersion::FIRST;
             let now = Timestamp::now();
             let id = dataset.clone();
             let owned = items.to_vec();
             let built = blocking(move || {
-                let mut seen = HashSet::new();
-                for (index, item) in owned.iter().enumerate() {
-                    item.validate().map_err(|err| at_index(index, err))?;
-                    if let Some(id) = &item.id
-                        && !seen.insert(id.clone())
-                    {
-                        return Err(Error::invalid_input(format!(
-                            "item `{id}` appears twice in the import"
-                        )));
-                    }
-                }
+                check_import(&owned)?;
                 build(&id, owned, true, version, now)
             })
             .await?;
@@ -689,7 +646,7 @@ impl DatasetStore for PostgresStore {
     ) -> Result<Option<DatasetItem>> {
         in_transaction!(self, tx, {
             let stored = require(tx, tenant, dataset, false).await?;
-            let Some(at) = resolve(&stored.dataset, version)? else {
+            let Some(at) = stored.dataset.resolve_version(version)? else {
                 return Ok(None);
             };
             let row = tx
@@ -729,7 +686,7 @@ impl DatasetStore for PostgresStore {
         let limit = page.effective_limit();
         let items = in_transaction!(self, tx, {
             let stored = require(tx, tenant, dataset, false).await?;
-            let at = resolve(&stored.dataset, version)?;
+            let at = stored.dataset.resolve_version(version)?;
             filter.validate()?;
             let after = page.cursor.as_deref().map(item_cursor).transpose()?;
             let Some(at) = at else {

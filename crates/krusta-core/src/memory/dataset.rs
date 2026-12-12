@@ -1,6 +1,6 @@
 //! [`MemoryDatasetStore`]: a [`DatasetStore`] in process memory (RFC 0017).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::Bound;
 use std::sync::Mutex;
@@ -11,8 +11,8 @@ use super::lock;
 use crate::connector::DatasetStore;
 use crate::dataset::{
     Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
-    MAX_DATASET_ITEM_BYTES, MAX_ITEMS, NewDataset, NewItem, PurgedSources, VersionInfo,
-    item_cursor, name_cursor, version_cursor,
+    NewDataset, NewItem, PurgedSources, VersionInfo, check_import, check_totals, item_cursor,
+    name_cursor, version_cursor,
 };
 use crate::error::{Error, Result};
 use crate::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
@@ -65,20 +65,6 @@ struct StoredDataset {
 }
 
 impl StoredDataset {
-    /// The version a read of `version` resolves to; `Ok(None)` for the latest version of a
-    /// dataset with none yet.
-    fn resolve(&self, version: Option<DatasetVersion>) -> Result<Option<DatasetVersion>> {
-        let latest = self.dataset.latest_version;
-        match version {
-            None => Ok(latest),
-            Some(version) if latest.is_some_and(|latest| version <= latest) => Ok(Some(version)),
-            Some(version) => Err(Error::invalid_input(format!(
-                "dataset `{}` has no version {version}",
-                self.dataset.id
-            ))),
-        }
-    }
-
     /// The size of `id` at the latest version, `None` when it is not present there.
     fn latest_size(&self, id: &DatasetItemId) -> Option<u64> {
         let latest = self.dataset.latest_version?;
@@ -129,7 +115,7 @@ struct Built {
 /// recomputes counts and sizes under the lock, so they need no gate. A write builds and
 /// sizes its items without holding the data lock, then applies them under it, so reads are
 /// not blocked while a large write is built. Reads scan the items of one dataset under the
-/// lock, which [`MAX_ITEMS`] bounds. `krusta-core` has no runtime, so that work runs on the
+/// lock, which [`MAX_ITEMS`](crate::dataset::MAX_ITEMS) bounds. `krusta-core` has no runtime, so that work runs on the
 /// calling task: this store is for development and tests, and the SQL backends move it to
 /// `spawn_blocking`.
 ///
@@ -238,16 +224,7 @@ impl MemoryDatasetStore {
             bytes = bytes.saturating_sub(old);
             count = count.saturating_sub(1);
         }
-        if count > MAX_ITEMS {
-            return Err(Error::invalid_input(format!(
-                "a dataset holds at most {MAX_ITEMS} items"
-            )));
-        }
-        if bytes > MAX_DATASET_ITEM_BYTES {
-            return Err(Error::invalid_input(format!(
-                "a dataset holds at most {MAX_DATASET_ITEM_BYTES} bytes of items"
-            )));
-        }
+        check_totals(count, bytes)?;
 
         let changed = u64::try_from(built.len() + delete.len()).unwrap_or(u64::MAX);
         for entry in built {
@@ -474,24 +451,7 @@ impl DatasetStore for MemoryDatasetStore {
         {
             return Err(already(dataset));
         }
-        if u64::try_from(items.len()).unwrap_or(u64::MAX) > MAX_ITEMS {
-            return Err(Error::invalid_input(format!(
-                "an import holds at most {MAX_ITEMS} items"
-            )));
-        }
-        let mut seen = HashSet::new();
-        for (index, item) in items.iter().enumerate() {
-            item.validate().map_err(|err| {
-                Error::new(err.code(), format!("item {index}: {}", err.message())).with_source(err)
-            })?;
-            if let Some(id) = &item.id
-                && !seen.insert(id)
-            {
-                return Err(Error::invalid_input(format!(
-                    "item `{id}` appears twice in the import"
-                )));
-            }
-        }
+        check_import(items)?;
         let version = DatasetVersion::FIRST;
         let now = Timestamp::now();
         let built = Self::build(dataset, items, version, now, true)?;
@@ -513,7 +473,7 @@ impl DatasetStore for MemoryDatasetStore {
     ) -> Result<Option<DatasetItem>> {
         let inner = lock(&self.inner)?;
         let stored = inner.dataset(tenant, dataset)?;
-        let Some(version) = stored.resolve(version)? else {
+        let Some(version) = stored.dataset.resolve_version(version)? else {
             return Ok(None);
         };
         Ok(stored
@@ -533,7 +493,7 @@ impl DatasetStore for MemoryDatasetStore {
     ) -> Result<Page<DatasetItem>> {
         let inner = lock(&self.inner)?;
         let stored = inner.dataset(tenant, dataset)?;
-        let version = stored.resolve(version)?;
+        let version = stored.dataset.resolve_version(version)?;
         filter.validate()?;
         let after = page.cursor.as_deref().map(item_cursor).transpose()?;
         let Some(version) = version else {
