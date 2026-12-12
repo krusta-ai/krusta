@@ -25,7 +25,8 @@ use serde_json::{Map, Value};
 
 #[cfg(doc)]
 use super::MAX_TEXT_CHARS;
-use super::{ScoreRecord, ScoreSource, ScoreTarget, check_text};
+use super::{ScoreRecord, ScoreSource, ScoreTarget};
+use crate::dataset::{check_name, check_text};
 use crate::error::{Error, Result};
 use crate::id::{AnnotationQueueId, ScorerName, TenantId};
 use crate::principal::PrincipalKey;
@@ -33,8 +34,9 @@ use crate::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
 use crate::time::Timestamp;
 use crate::trace::{SpanId, TraceId};
 
-/// Longest queue name, in characters.
-pub const MAX_QUEUE_NAME_CHARS: usize = 200;
+/// Longest queue name, in characters: the shared display-name limit,
+/// [`MAX_NAME_CHARS`](crate::dataset::MAX_NAME_CHARS).
+pub const MAX_QUEUE_NAME_CHARS: usize = crate::dataset::MAX_NAME_CHARS;
 /// Most fields in a rubric.
 pub const MAX_RUBRIC_FIELDS: usize = 50;
 /// Most options of a [`RubricKind::Label`] field.
@@ -202,7 +204,7 @@ impl RubricField {
                 self.name
             )));
         }
-        check_text("description", self.description.as_deref())?;
+        check_text("a description", self.description.as_deref())?;
         match &self.kind {
             RubricKind::Boolean | RubricKind::Text => Ok(()),
             RubricKind::Scale { min, max } => {
@@ -235,7 +237,7 @@ impl RubricField {
             if option.is_empty() {
                 return Err(Error::invalid_input("a label option must not be empty"));
             }
-            check_text("label option", Some(option))?;
+            check_text("a label option", Some(option))?;
             if !seen.insert(option.as_str()) {
                 return Err(Error::invalid_input(format!(
                     "rubric field `{}` has the option `{option}` twice",
@@ -619,7 +621,7 @@ impl ReviewAnswer {
     /// Checks the answer against `field`. `invalid_input` on a mismatch; `unsupported`
     /// for a field of a kind this version does not know.
     fn check(&self, field: &RubricField) -> Result<()> {
-        check_text("comment", self.comment.as_deref())?;
+        check_text("a comment", self.comment.as_deref())?;
         let fits = match (&field.kind, &self.value) {
             (RubricKind::Boolean, AnswerValue::Boolean { .. }) => true,
             (RubricKind::Scale { min, max }, AnswerValue::Scale { value }) => {
@@ -635,7 +637,7 @@ impl ReviewAnswer {
                         field.name
                     )));
                 }
-                check_text("text", Some(text))?;
+                check_text("a text", Some(text))?;
                 true
             }
             (RubricKind::Unknown, _) => {
@@ -746,12 +748,8 @@ pub fn check_review_batch(
 /// The rules shared by [`CreateQueueRequest::validate`] and
 /// [`AnnotationQueue::validate`].
 fn check_queue(name: &str, description: Option<&str>, rubric: &[RubricField]) -> Result<()> {
-    if !(1..=MAX_QUEUE_NAME_CHARS).contains(&name.chars().count()) {
-        return Err(Error::invalid_input(format!(
-            "a queue name is 1 to {MAX_QUEUE_NAME_CHARS} characters"
-        )));
-    }
-    check_text("description", description)?;
+    check_name("a queue name", name)?;
+    check_text("a description", description)?;
     if !(1..=MAX_RUBRIC_FIELDS).contains(&rubric.len()) {
         return Err(Error::invalid_input(format!(
             "a rubric has 1 to {MAX_RUBRIC_FIELDS} fields"

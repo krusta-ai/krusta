@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::dataset::{
-    DatasetVersion, MAX_NAME_CHARS, MAX_PURGED_TRACE_IDS, ToolMockReport, UnmockedToolPolicy,
+    DatasetVersion, MAX_PURGED_TRACE_IDS, ToolMockReport, UnmockedToolPolicy, check_name,
     check_size,
 };
 use crate::error::{Error, ErrorCode, Result};
@@ -508,16 +508,6 @@ fn check_range(field: &str, value: u64, min: u64, max: u64) -> Result<()> {
     } else {
         Err(Error::invalid_input(format!(
             "`{field}` is {min} to {max}, not {value}"
-        )))
-    }
-}
-
-fn check_name(what: &str, name: &str) -> Result<()> {
-    if (1..=MAX_NAME_CHARS).contains(&name.chars().count()) {
-        Ok(())
-    } else {
-        Err(Error::invalid_input(format!(
-            "{what} is 1 to {MAX_NAME_CHARS} characters"
         )))
     }
 }
