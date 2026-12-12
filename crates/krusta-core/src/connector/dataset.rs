@@ -20,7 +20,8 @@ use crate::page::{Page, PageRequest};
 ///   other rule. The exceptions are `hide_item` and `purge_item`, which answer `Ok`, with
 ///   nothing purged, for a missing dataset or item: they are idempotent.
 /// - A `version` above the dataset's `latest_version`, or any version of a dataset with no
-///   version yet, is `invalid_input` in `get_item` and `list_items`.
+///   version yet, is `invalid_input` in `get_item` and `list_items`
+///   ([`Dataset::resolve_version`] is the reference).
 /// - `write_items` applies one [`ItemWrite`] as one new version, atomically:
 ///   - the rules of [`ItemWrite::validate`] (an empty write, too many items, an id twice,
 ///     an invalid item) are `invalid_input`;
@@ -85,7 +86,9 @@ pub trait DatasetStore: Send + Sync {
     /// Deletes the dataset, its items, their history and its versions. Idempotent.
     async fn delete_dataset(&self, tenant: &TenantId, id: &DatasetId) -> Result<()>;
 
-    /// Applies one write as one new version, atomically, and returns the version.
+    /// Applies one write as one new version, atomically, and returns the version. Backends
+    /// check the dataset's new totals with
+    /// [`check_totals`](crate::dataset::check_totals) before they commit.
     async fn write_items(
         &self,
         tenant: &TenantId,
@@ -97,7 +100,9 @@ pub trait DatasetStore: Send + Sync {
     /// it. Items keep their `id`; one without gets a new id. `conflict` when the dataset
     /// already has a version; an invalid item, an id twice, more than
     /// [`MAX_ITEMS`](crate::dataset::MAX_ITEMS) items or the size limits of `write_items`
-    /// are `invalid_input`. Atomic: any error writes nothing.
+    /// are `invalid_input`. Atomic: any error writes nothing. Backends run
+    /// [`check_import`](crate::dataset::check_import) for the rules that need no store and
+    /// [`check_totals`](crate::dataset::check_totals) on the totals, as `write_items` does.
     async fn import_items(
         &self,
         tenant: &TenantId,

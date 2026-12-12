@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use krusta_core::connector::DatasetStore;
 use krusta_core::dataset::{
     Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
-    MAX_DATASET_ITEM_BYTES, MAX_ITEMS, NewDataset, NewItem, PurgedSources, VersionInfo,
+    NewDataset, NewItem, PurgedSources, VersionInfo, at_item, check_import, check_totals,
     item_cursor, name_cursor, version_cursor,
 };
 use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
@@ -107,20 +107,6 @@ fn name_owner(conn: &Connection, tenant: &TenantId, name: &DatasetName) -> Resul
     )
     .optional()
     .map_err(Error::backend)
-}
-
-/// The version a read of `requested` resolves to; `Ok(None)` for the latest version of a
-/// dataset with none yet.
-fn resolve(dataset: &Dataset, requested: Option<DatasetVersion>) -> Result<Option<DatasetVersion>> {
-    let latest = dataset.latest_version;
-    match requested {
-        None => Ok(latest),
-        Some(v) if latest.is_some_and(|latest| v <= latest) => Ok(Some(v)),
-        Some(v) => Err(Error::invalid_input(format!(
-            "dataset `{}` has no version {v}",
-            dataset.id
-        ))),
-    }
 }
 
 /// Whether the item has a row, and whether it is hidden.
@@ -225,11 +211,6 @@ fn insert_revision(
     Ok(())
 }
 
-/// Keeps the code of `err` and names the item's index.
-fn at_index(index: usize, err: Error) -> Error {
-    Error::new(err.code(), format!("item {index}: {}", err.message())).with_source(err)
-}
-
 /// One write as `version`: creates (every item when `keep_ids`, else the items without an
 /// id), updates, deletes, then the version row and the dataset row. Runs inside the
 /// caller's transaction, so an error leaves nothing behind.
@@ -268,8 +249,8 @@ fn apply(
             items += 1;
         }
         let item = DatasetItem::from_new(new.clone(), id.clone(), dataset.clone(), version, now)
-            .map_err(|err| at_index(index, err))?;
-        let size = size_of(&item).map_err(|err| at_index(index, err))?;
+            .map_err(|err| at_item(index, err))?;
+        let size = size_of(&item).map_err(|err| at_item(index, err))?;
         bytes = bytes.saturating_add(size);
         let revision = if update {
             ItemRevision::updated(item)
@@ -292,16 +273,7 @@ fn apply(
             0,
         )?;
     }
-    if items > MAX_ITEMS {
-        return Err(Error::invalid_input(format!(
-            "a dataset holds at most {MAX_ITEMS} items"
-        )));
-    }
-    if bytes > MAX_DATASET_ITEM_BYTES {
-        return Err(Error::invalid_input(format!(
-            "a dataset holds at most {MAX_DATASET_ITEM_BYTES} bytes of items"
-        )));
-    }
+    check_totals(items, bytes)?;
     let changed = u64::try_from(upsert.len() + delete.len()).unwrap_or(u64::MAX);
     conn.execute(
         "INSERT INTO krusta_dataset_versions \
@@ -513,22 +485,7 @@ impl DatasetStore for SqliteStore {
                     "dataset `{dataset}` already has a version"
                 )));
             }
-            if u64::try_from(items.len()).unwrap_or(u64::MAX) > MAX_ITEMS {
-                return Err(Error::invalid_input(format!(
-                    "an import holds at most {MAX_ITEMS} items"
-                )));
-            }
-            let mut seen = std::collections::HashSet::new();
-            for (index, item) in items.iter().enumerate() {
-                item.validate().map_err(|err| at_index(index, err))?;
-                if let Some(id) = &item.id
-                    && !seen.insert(id)
-                {
-                    return Err(Error::invalid_input(format!(
-                        "item `{id}` appears twice in the import"
-                    )));
-                }
-            }
+            check_import(&items)?;
             apply(tx, stored, &items, true, &[], DatasetVersion::FIRST)?;
             Ok(DatasetVersion::FIRST)
         })
@@ -545,7 +502,7 @@ impl DatasetStore for SqliteStore {
         let (tenant, dataset, id) = (tenant.clone(), dataset.clone(), id.clone());
         self.call(move |conn| {
             let stored = require(conn, &tenant, &dataset)?;
-            let Some(at) = resolve(&stored.dataset, version)? else {
+            let Some(at) = stored.dataset.resolve_version(version)? else {
                 return Ok(None);
             };
             revision_at(conn, &tenant, &dataset, &id, at)?
@@ -570,7 +527,7 @@ impl DatasetStore for SqliteStore {
         let items = self
             .call(move |conn| {
                 let stored = require(conn, &tenant, &dataset)?;
-                let at = resolve(&stored.dataset, version)?;
+                let at = stored.dataset.resolve_version(version)?;
                 filter.validate()?;
                 let after = cursor.as_deref().map(item_cursor).transpose()?;
                 let Some(at) = at else {

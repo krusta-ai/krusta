@@ -223,6 +223,131 @@ impl Dataset {
         *self = next;
         Ok(())
     }
+
+    /// The version a read of `requested` resolves to: the latest version when `None`
+    /// (`Ok(None)` for a dataset with no version yet), else `requested` itself.
+    /// `invalid_input` for a version the dataset does not have.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{Dataset, DatasetVersion, NewDataset};
+    /// use krusta_core::id::{DatasetId, DatasetName, TenantId};
+    /// use krusta_core::time::Timestamp;
+    ///
+    /// let new = NewDataset::new(DatasetName::try_from("support")?);
+    /// let tenant = TenantId::try_from("acme")?;
+    /// let dataset = Dataset::create(tenant, DatasetId::generate(), new, Timestamp::now())?;
+    /// assert_eq!(dataset.resolve_version(None)?, None);
+    /// assert!(dataset.resolve_version(Some(DatasetVersion::FIRST)).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn resolve_version(
+        &self,
+        requested: Option<DatasetVersion>,
+    ) -> Result<Option<DatasetVersion>> {
+        let latest = self.latest_version;
+        match requested {
+            None => Ok(latest),
+            Some(version) if latest.is_some_and(|latest| version <= latest) => Ok(Some(version)),
+            Some(version) => Err(Error::invalid_input(format!(
+                "dataset `{}` has no version {version}",
+                self.id
+            ))),
+        }
+    }
+}
+
+/// Checks the totals a dataset would have after a write: at most [`MAX_ITEMS`] items and
+/// [`MAX_DATASET_ITEM_BYTES`] bytes of items. Stores call it once they know the new
+/// totals, before they commit. Every failure is `invalid_input`.
+///
+/// ```
+/// use krusta_core::dataset::{MAX_ITEMS, check_totals};
+///
+/// assert!(check_totals(MAX_ITEMS, 0).is_ok());
+/// assert!(check_totals(MAX_ITEMS + 1, 0).is_err());
+/// ```
+pub fn check_totals(items: u64, bytes: u64) -> Result<()> {
+    if items > MAX_ITEMS {
+        return Err(Error::invalid_input(format!(
+            "a dataset holds at most {MAX_ITEMS} items"
+        )));
+    }
+    if bytes > MAX_DATASET_ITEM_BYTES {
+        return Err(Error::invalid_input(format!(
+            "a dataset holds at most {MAX_DATASET_ITEM_BYTES} bytes of items"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the rules of `import_items` that need no store: at most [`MAX_ITEMS`] items,
+/// every item valid ([`NewItem::validate`], with the failure named by [`at_item`]) and no
+/// id twice. Every failure is `invalid_input`.
+///
+/// ```
+/// use krusta_core::dataset::{NewItem, check_import};
+/// use krusta_core::id::DatasetItemId;
+/// use serde_json::json;
+///
+/// let id = DatasetItemId::generate();
+/// let twice = [
+///     NewItem::new(json!("a")).with_id(id.clone()),
+///     NewItem::new(json!("b")).with_id(id),
+/// ];
+/// assert!(check_import(&twice).is_err());
+/// assert!(check_import(&[NewItem::new(json!("a")), NewItem::new(json!("b"))]).is_ok());
+/// ```
+pub fn check_import(items: &[NewItem]) -> Result<()> {
+    check_import_len(items.len())?;
+    let mut seen = std::collections::HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        item.validate().map_err(|err| at_item(index, err))?;
+        if let Some(id) = &item.id
+            && !seen.insert(id)
+        {
+            return Err(Error::invalid_input(format!(
+                "item `{id}` appears twice in the import"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The cheap part of [`check_import`]: an import of `len` items holds at most
+/// [`MAX_ITEMS`]. A store that copies the items before it runs [`check_import`] (to move
+/// the work off the runtime) calls this first, after the `not_found` and `conflict`
+/// checks, so an oversized import is rejected before anything is copied. `invalid_input`
+/// when it is too long.
+///
+/// ```
+/// use krusta_core::dataset::{MAX_ITEMS, check_import_len};
+///
+/// assert!(check_import_len(10).is_ok());
+/// assert!(check_import_len(MAX_ITEMS as usize + 1).is_err());
+/// ```
+pub fn check_import_len(len: usize) -> Result<()> {
+    if u64::try_from(len).unwrap_or(u64::MAX) > MAX_ITEMS {
+        return Err(Error::invalid_input(format!(
+            "an import holds at most {MAX_ITEMS} items"
+        )));
+    }
+    Ok(())
+}
+
+/// `err`, raised by item `index` of an import or a write, with the index in its message
+/// (`item 3: ...`). It keeps its code (the fault stays where it was) and becomes the
+/// source, so stores use it for every per-item failure.
+///
+/// ```
+/// use krusta_core::dataset::at_item;
+/// use krusta_core::{Error, ErrorCode};
+///
+/// let err = at_item(3, Error::invalid_input("too large"));
+/// assert_eq!(err.code(), ErrorCode::InvalidInput);
+/// assert_eq!(err.message(), "item 3: too large");
+/// ```
+pub fn at_item(index: usize, err: Error) -> Error {
+    Error::new(err.code(), format!("item {index}: {}", err.message())).with_source(err)
 }
 
 /// What `create_dataset` takes: the fields a caller chooses.
@@ -2123,6 +2248,61 @@ mod tests {
         assert_eq!(err.message(), "upsert[3]: cannot measure the item");
         let source = std::error::Error::source(&err).unwrap();
         assert_eq!(source.to_string(), "internal: cannot measure the item");
+    }
+
+    #[test]
+    fn import_checks_name_the_failing_item() {
+        let unknown = NewItem::new(json!("b")).with_source(ItemSource::Unknown);
+        let err = check_import(&[NewItem::new(json!("a")), unknown]).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        assert!(err.message().starts_with("item 1: "), "{}", err.message());
+
+        let id = DatasetItemId::generate();
+        let twice = [
+            NewItem::new(json!("a")).with_id(id.clone()),
+            NewItem::new(json!("b")).with_id(id),
+        ];
+        let err = check_import(&twice).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        assert!(err.message().contains("appears twice"), "{}", err.message());
+    }
+
+    #[test]
+    fn import_length_allows_the_limit_and_rejects_one_more() {
+        let max = usize::try_from(MAX_ITEMS).unwrap();
+        assert!(check_import_len(max).is_ok());
+        let err = check_import_len(max + 1).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        assert!(err.message().contains("at most"), "{}", err.message());
+    }
+
+    #[test]
+    fn totals_allow_the_limits_and_reject_one_more() {
+        assert!(check_totals(MAX_ITEMS, MAX_DATASET_ITEM_BYTES).is_ok());
+        assert!(check_totals(MAX_ITEMS + 1, 0).is_err());
+        assert!(check_totals(0, MAX_DATASET_ITEM_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn a_version_after_the_latest_does_not_resolve() {
+        let new = NewDataset::new(DatasetName::try_from("support").unwrap());
+        let tenant = TenantId::try_from("acme").unwrap();
+        let mut dataset =
+            Dataset::create(tenant, DatasetId::generate(), new, Timestamp::now()).unwrap();
+        dataset.latest_version = Some(DatasetVersion::FIRST);
+        assert_eq!(
+            dataset.resolve_version(None).unwrap(),
+            Some(DatasetVersion::FIRST)
+        );
+        assert_eq!(
+            dataset
+                .resolve_version(Some(DatasetVersion::FIRST))
+                .unwrap(),
+            Some(DatasetVersion::FIRST)
+        );
+        let later = DatasetVersion::FIRST.next().unwrap();
+        let err = dataset.resolve_version(Some(later)).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
     }
 
     #[test]
