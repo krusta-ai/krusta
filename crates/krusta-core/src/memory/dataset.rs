@@ -48,6 +48,13 @@ impl StoredItem {
         self.at(version)?.revision.item.as_ref()
     }
 
+    /// The item at `version` with its stored size, `None` when absent, deleted or hidden
+    /// then.
+    fn sized_at(&self, version: DatasetVersion) -> Option<(&DatasetItem, u64)> {
+        let stored = self.at(version)?;
+        Some((self.item_at(version)?, stored.size))
+    }
+
     /// The size the item counts at `version`; `None` unless present.
     fn size_at(&self, version: DatasetVersion) -> Option<u64> {
         self.item_at(version)?;
@@ -267,6 +274,22 @@ impl MemoryDatasetStore {
 /// The version after `latest`.
 fn next_version(latest: Option<DatasetVersion>) -> Result<DatasetVersion> {
     latest.map_or(Ok(DatasetVersion::FIRST), DatasetVersion::next)
+}
+
+/// A page of large `items` (already past the cursor, in order) with their stored sizes:
+/// at most the page's limit and [`MAX_PAGE_BYTES`](crate::page::MAX_PAGE_BYTES), and the
+/// cursor of the last one when more follow.
+fn sized_page_of<T>(
+    items: impl Iterator<Item = (T, u64)>,
+    page: &PageRequest,
+    cursor_of: impl FnOnce(&T) -> String,
+) -> Page<T> {
+    let rows: Vec<(T, usize)> = items
+        .take(page.effective_limit() + 1)
+        .map(|(item, size)| (item, usize::try_from(size).unwrap_or(usize::MAX)))
+        .collect();
+    let (items, next_cursor) = page.split_overfetch_sized(rows, cursor_of);
+    Page { items, next_cursor }
 }
 
 /// A page of `items` (already past the cursor, in order): at most the page's limit, and
@@ -504,10 +527,10 @@ impl DatasetStore for MemoryDatasetStore {
         let items = stored
             .items
             .range((start, Bound::Unbounded))
-            .filter_map(|(_, item)| item.item_at(version))
-            .filter(|item| matcher.matches(item))
-            .cloned();
-        Ok(page_of(items, page, |item| item.id.to_string()))
+            .filter_map(|(_, item)| item.sized_at(version))
+            .filter(|(item, _)| matcher.matches(item))
+            .map(|(item, size)| (item.clone(), size));
+        Ok(sized_page_of(items, page, |item| item.id.to_string()))
     }
 
     async fn item_history(
@@ -526,10 +549,9 @@ impl DatasetStore for MemoryDatasetStore {
             .filter(|item| !item.hidden)
             .into_iter()
             .flat_map(|item| &item.revisions)
-            .map(|stored| &stored.revision)
-            .filter(|revision| after.is_none_or(|after| revision.version > after))
-            .cloned();
-        Ok(page_of(revisions, page, |revision| {
+            .filter(|stored| after.is_none_or(|after| stored.revision.version > after))
+            .map(|stored| (stored.revision.clone(), stored.size));
+        Ok(sized_page_of(revisions, page, |revision| {
             revision.version.to_string()
         }))
     }

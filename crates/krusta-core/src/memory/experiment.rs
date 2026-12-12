@@ -370,7 +370,20 @@ impl ExperimentStore for MemoryExperimentStore {
             .take(page.effective_limit().saturating_add(1))
             .map(|(_, result)| result.clone())
             .collect();
-        let (items, next_cursor) = page.split_overfetch(results, |last| last.item_id.to_string());
+        drop(state);
+        // Each result counts at its JSON size against the page's byte budget, measured
+        // after the lock is released.
+        let results = results
+            .into_iter()
+            .map(|result| {
+                let size = serde_json::to_vec(&result)
+                    .map_err(|err| Error::internal("encode an item result").with_source(err))?
+                    .len();
+                Ok((result, size))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (items, next_cursor) =
+            page.split_overfetch_sized(results, |last| last.item_id.to_string());
         Ok(Page { items, next_cursor })
     }
 

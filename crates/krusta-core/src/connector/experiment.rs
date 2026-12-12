@@ -151,6 +151,9 @@ pub trait ExperimentStore: Send + Sync {
     async fn put_item_result(&self, tenant: &TenantId, result: &ItemResult) -> Result<u64>;
 
     /// The results of `experiment`, by item id.
+    ///
+    /// A page also ends before its records pass [`MAX_PAGE_BYTES`](crate::page::MAX_PAGE_BYTES)
+    /// in stored size, keeping at least one, and then carries a next cursor.
     async fn list_item_results(
         &self,
         tenant: &TenantId,

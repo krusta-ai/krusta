@@ -427,6 +427,17 @@ fn paged<T>(page: &PageRequest, rows: Vec<T>, cursor_of: impl FnOnce(&T) -> Stri
     Page { items, next_cursor }
 }
 
+/// The page of large `rows` (fetched with one extra), each with the length of its stored
+/// record: at most the page's limit and [`MAX_PAGE_BYTES`](krusta_core::page::MAX_PAGE_BYTES).
+fn sized_paged<T>(
+    page: &PageRequest,
+    rows: Vec<(T, usize)>,
+    cursor_of: impl FnOnce(&T) -> String,
+) -> Page<T> {
+    let (items, next_cursor) = page.split_overfetch_sized(rows, cursor_of);
+    Page { items, next_cursor }
+}
+
 /// Opens a connection and a transaction, runs `$body` with `$tx` bound to it and commits
 /// when the body succeeds; on an error, or when the future is dropped, the transaction
 /// rolls back.
@@ -721,7 +732,7 @@ impl DatasetStore for PostgresStore {
                     for record in records {
                         let item = decode_item(&record)?;
                         if search.matches(&item) {
-                            matched.push(item);
+                            matched.push((item, record.len()));
                             if matched.len() == wanted {
                                 break;
                             }
@@ -740,7 +751,7 @@ impl DatasetStore for PostgresStore {
                 }
             }
         })?;
-        Ok(paged(page, items, |item| item.id.to_string()))
+        Ok(sized_paged(page, items, |item| item.id.to_string()))
     }
 
     async fn item_history(
@@ -779,12 +790,12 @@ impl DatasetStore for PostgresStore {
             blocking(move || {
                 records
                     .iter()
-                    .map(|record| decode_revision(record))
+                    .map(|record| Ok((decode_revision(record)?, record.len())))
                     .collect()
             })
             .await
         })?;
-        Ok(paged(page, revisions, |revision| {
+        Ok(sized_paged(page, revisions, |revision| {
             revision.version.to_string()
         }))
     }

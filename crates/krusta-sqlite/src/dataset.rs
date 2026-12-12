@@ -312,6 +312,17 @@ fn paged<T>(page: &PageRequest, rows: Vec<T>, cursor_of: impl FnOnce(&T) -> Stri
     Page { items, next_cursor }
 }
 
+/// The page of large `rows` (fetched with one extra), each with the length of its stored
+/// record: at most the page's limit and [`MAX_PAGE_BYTES`](krusta_core::page::MAX_PAGE_BYTES).
+fn sized_paged<T>(
+    page: &PageRequest,
+    rows: Vec<(T, usize)>,
+    cursor_of: impl FnOnce(&T) -> String,
+) -> Page<T> {
+    let (items, next_cursor) = page.split_overfetch_sized(rows, cursor_of);
+    Page { items, next_cursor }
+}
+
 #[async_trait]
 impl DatasetStore for SqliteStore {
     async fn create_dataset(&self, tenant: &TenantId, new: &NewDataset) -> Result<Dataset> {
@@ -566,15 +577,16 @@ impl DatasetStore for SqliteStore {
                 while items.len() <= limit
                     && let Some(row) = rows.next().map_err(Error::backend)?
                 {
-                    let item = revision_item(&get::<String>(row, 0)?)?;
+                    let record = get::<String>(row, 0)?;
+                    let item = revision_item(&record)?;
                     if matcher.matches(&item) {
-                        items.push(item);
+                        items.push((item, record.len()));
                     }
                 }
                 Ok(items)
             })
             .await?;
-        Ok(paged(page, items, |item| item.id.to_string()))
+        Ok(sized_paged(page, items, |item| item.id.to_string()))
     }
 
     async fn item_history(
@@ -612,11 +624,13 @@ impl DatasetStore for SqliteStore {
                     ])
                     .map_err(Error::backend)?;
                 collect_rows(&mut rows, |row| {
-                    from_json::<ItemRevision>(&get::<String>(row, 0)?, "item revision")
+                    let record = get::<String>(row, 0)?;
+                    let revision = from_json::<ItemRevision>(&record, "item revision")?;
+                    Ok((revision, record.len()))
                 })
             })
             .await?;
-        Ok(paged(page, revisions, |revision| {
+        Ok(sized_paged(page, revisions, |revision| {
             revision.version.to_string()
         }))
     }
