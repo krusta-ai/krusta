@@ -1779,6 +1779,7 @@ const _: () = {
     assert_send_sync::<DatasetItem>();
     assert_send_sync::<NewItem>();
     assert_send_sync::<ItemWrite>();
+    assert_send_sync::<ItemMatcher>();
     assert_send_sync::<SnapshotItems<&[u8]>>();
 };
 
