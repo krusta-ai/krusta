@@ -642,11 +642,15 @@ impl Items<'_> {
                 store.write_progress(&summary).await;
             }
         }
-        self.events.send(ExperimentEvent::ItemCompleted {
-            result: Box::new(result.clone()),
-        });
         if keep {
+            self.events.send_with(|| ExperimentEvent::ItemCompleted {
+                result: Box::new(result.clone()),
+            });
             lock(self.results).push(result);
+        } else {
+            self.events.send_with(|| ExperimentEvent::ItemCompleted {
+                result: Box::new(result),
+            });
         }
     }
 }
@@ -989,9 +993,16 @@ impl Events {
     }
 
     fn send(&self, event: ExperimentEvent) {
+        self.send_with(|| event);
+    }
+
+    /// Like [`send`](Self::send), but builds the event only when an observer will get it,
+    /// so an event that copies a large result costs nothing without one.
+    fn send_with(&self, event: impl FnOnce() -> ExperimentEvent) {
         let Some(queue) = &self.queue else {
             return;
         };
+        let event = event();
         if let Ok(mut state) = queue.state.lock() {
             if state.events.len() == OBSERVER_BUFFER {
                 state.events.pop_front();
