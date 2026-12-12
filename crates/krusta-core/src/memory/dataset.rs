@@ -175,9 +175,9 @@ impl MemoryDatasetStore {
                 let at = |err| at_item(index, err);
                 let update = new.id.is_some() && !keep_ids;
                 let id = new.id.clone().unwrap_or_else(DatasetItemId::generate);
-                let item = DatasetItem::from_new(new.clone(), id, dataset.clone(), version, now)
-                    .map_err(at)?;
-                let size = item.serialized_len().map_err(at)?;
+                let (item, size) =
+                    DatasetItem::from_new_sized(new.clone(), id, dataset.clone(), version, now)
+                        .map_err(at)?;
                 Ok(Built {
                     item,
                     size: u64::try_from(size).unwrap_or(u64::MAX),

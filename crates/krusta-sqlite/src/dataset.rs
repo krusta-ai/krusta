@@ -46,9 +46,9 @@ fn version(value: i64) -> Result<DatasetVersion> {
     })
 }
 
-/// The size of an item as `SQLite` stores it.
-fn size_of(item: &DatasetItem) -> Result<u64> {
-    let size = item.serialized_len()?;
+/// The size of an item, as [`DatasetItem::from_new_sized`] measured it, as `SQLite`
+/// stores it.
+fn size_of(size: usize) -> Result<u64> {
     u64::try_from(size)
         .map_err(|err| Error::new(ErrorCode::Internal, "item size above u64::MAX").with_source(err))
 }
@@ -248,9 +248,10 @@ fn apply(
             .map_err(Error::backend)?;
             items += 1;
         }
-        let item = DatasetItem::from_new(new.clone(), id.clone(), dataset.clone(), version, now)
-            .map_err(|err| at_item(index, err))?;
-        let size = size_of(&item).map_err(|err| at_item(index, err))?;
+        let (item, size) =
+            DatasetItem::from_new_sized(new.clone(), id.clone(), dataset.clone(), version, now)
+                .map_err(|err| at_item(index, err))?;
+        let size = size_of(size).map_err(|err| at_item(index, err))?;
         bytes = bytes.saturating_add(size);
         let revision = if update {
             ItemRevision::updated(item)

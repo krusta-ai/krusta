@@ -243,9 +243,10 @@ fn build(
             let at = |err| at_item(index, err);
             let update = new.id.is_some() && !keep_ids;
             let id = new.id.clone().unwrap_or_else(DatasetItemId::generate);
-            let item = DatasetItem::from_new(new, id.clone(), dataset.clone(), version, now)
-                .map_err(at)?;
-            let size = u64::try_from(item.serialized_len().map_err(at)?).unwrap_or(u64::MAX);
+            let (item, size) =
+                DatasetItem::from_new_sized(new, id.clone(), dataset.clone(), version, now)
+                    .map_err(at)?;
+            let size = u64::try_from(size).unwrap_or(u64::MAX);
             let revision = if update {
                 ItemRevision::updated(item)
             } else {

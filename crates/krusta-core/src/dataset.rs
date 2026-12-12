@@ -537,6 +537,36 @@ impl DatasetItem {
         version: DatasetVersion,
         now: Timestamp,
     ) -> Result<Self> {
+        Self::from_new_sized(new, id, dataset, version, now).map(|(item, _)| item)
+    }
+
+    /// [`from_new`](Self::from_new), also returning the item's
+    /// [`serialized_len`](Self::serialized_len), which the size check has just measured.
+    /// Stores that keep the size of each item call this, so the item is serialized once.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{DatasetItem, DatasetVersion, NewItem};
+    /// use krusta_core::id::{DatasetId, DatasetItemId};
+    /// use krusta_core::time::Timestamp;
+    /// use serde_json::json;
+    ///
+    /// let (item, size) = DatasetItem::from_new_sized(
+    ///     NewItem::new(json!("Refund order 7")),
+    ///     DatasetItemId::generate(),
+    ///     DatasetId::generate(),
+    ///     DatasetVersion::FIRST,
+    ///     Timestamp::now(),
+    /// )?;
+    /// assert_eq!(size, item.serialized_len()?);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn from_new_sized(
+        new: NewItem,
+        id: DatasetItemId,
+        dataset: DatasetId,
+        version: DatasetVersion,
+        now: Timestamp,
+    ) -> Result<(Self, usize)> {
         let item = Self {
             id,
             dataset_id: dataset,
@@ -550,8 +580,8 @@ impl DatasetItem {
             metadata: new.metadata,
             created_at: now,
         };
-        check_size("item", &item, MAX_ITEM_BYTES)?;
-        Ok(item)
+        let size = checked_size("item", &item, MAX_ITEM_BYTES)?;
+        Ok((item, size))
     }
 
     /// Size of the item as one snapshot line, in bytes, without the line break.
@@ -1637,13 +1667,18 @@ fn read_line(input: &mut impl BufRead, cap: usize) -> Result<Option<Vec<u8>>> {
 
 /// `invalid_input` when `value` serializes to more than `cap` bytes.
 pub(crate) fn check_size(what: &str, value: &impl Serialize, cap: usize) -> Result<()> {
+    checked_size(what, value, cap).map(drop)
+}
+
+/// The serialized length of `value`; `invalid_input` when it is above `cap` bytes.
+fn checked_size(what: &str, value: &impl Serialize, cap: usize) -> Result<usize> {
     let len = serialized_len(value)?;
     if len > cap {
         return Err(Error::invalid_input(format!(
             "a serialized {what} is at most {cap} bytes, this one is {len}"
         )));
     }
-    Ok(())
+    Ok(len)
 }
 
 /// Length of the JSON of `value`, counted without keeping it.
@@ -2330,6 +2365,26 @@ mod tests {
         let later = DatasetVersion::FIRST.next().unwrap();
         let err = dataset.resolve_version(Some(later)).unwrap_err();
         assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn a_sized_item_reports_the_size_it_checked() {
+        let build = |input| {
+            DatasetItem::from_new_sized(
+                NewItem::new(input),
+                DatasetItemId::generate(),
+                DatasetId::generate(),
+                DatasetVersion::FIRST,
+                Timestamp::now(),
+            )
+        };
+        let (item, size) = build(json!({"q": "refund"})).unwrap();
+        assert_eq!(size, item.serialized_len().unwrap());
+        assert_eq!(size, serde_json::to_vec(&item).unwrap().len());
+
+        let err = build(json!("x".repeat(MAX_ITEM_BYTES))).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        assert!(err.message().starts_with("a serialized item is at most"));
     }
 
     #[test]
