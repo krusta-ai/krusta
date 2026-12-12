@@ -18,9 +18,9 @@ use async_trait::async_trait;
 use deadpool_postgres::Transaction;
 use krusta_core::connector::DatasetStore;
 use krusta_core::dataset::{
-    Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
-    NewDataset, NewItem, PurgedSources, VersionInfo, at_item, check_import, check_import_len,
-    check_totals, item_cursor, name_cursor, version_cursor,
+    BuiltRevision, Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision,
+    ItemWrite, NewDataset, NewItem, PurgedSources, VersionInfo, build_revisions, check_import,
+    check_import_len, check_totals, item_cursor, name_cursor, version_cursor,
 };
 use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
 use krusta_core::page::{MAX_PAGE_BYTES, Page, PageRequest};
@@ -207,63 +207,13 @@ async fn latest_sizes(
     Ok(sizes)
 }
 
-/// One item of a write, built and serialized on the blocking pool.
-struct Built {
-    id: DatasetItemId,
-    /// Whether it updates an item the caller named, rather than creating one.
-    update: bool,
-    deleted: bool,
-    size: u64,
-    /// The `ItemRevision` as JSON.
-    record: String,
-}
-
-/// Builds the revisions of `upsert` at `version`; the first failure keeps its code and
-/// names the item's index.
-fn build(
-    dataset: &DatasetId,
-    upsert: Vec<NewItem>,
-    keep_ids: bool,
-    version: DatasetVersion,
-    now: Timestamp,
-) -> Result<Vec<Built>> {
-    upsert
-        .into_iter()
-        .enumerate()
-        .map(|(index, new)| {
-            let at = |err| at_item(index, err);
-            let update = new.id.is_some() && !keep_ids;
-            let id = new.id.clone().unwrap_or_else(DatasetItemId::generate);
-            let (item, size) =
-                DatasetItem::from_new_sized(new, id.clone(), dataset.clone(), version, now)
-                    .map_err(at)?;
-            let size = u64::try_from(size).unwrap_or(u64::MAX);
-            let revision = if update {
-                ItemRevision::updated(item)
-            } else {
-                ItemRevision::created(item)
-            };
-            let record = serde_json::to_string(&revision).map_err(|err| {
-                Error::internal("cannot serialize an item revision").with_source(err)
-            })?;
-            Ok(Built {
-                id,
-                update,
-                deleted: false,
-                size,
-                record,
-            })
-        })
-        .collect()
-}
-
 /// Inserts the revisions in `built` as `version`, in chunks.
 async fn insert_revisions(
     tx: &Transaction<'_>,
     tenant: &TenantId,
     dataset: &DatasetId,
     version: DatasetVersion,
-    built: &[Built],
+    built: &[BuiltRevision],
 ) -> Result<()> {
     let version = int(version.get())?;
     let mut start = 0;
@@ -340,7 +290,7 @@ async fn insert_items(
 async fn apply(
     tx: &Transaction<'_>,
     mut stored: Stored,
-    mut built: Vec<Built>,
+    mut built: Vec<BuiltRevision>,
     delete: &[DatasetItemId],
     version: DatasetVersion,
     now: Timestamp,
@@ -379,16 +329,10 @@ async fn apply(
     check_totals(items, bytes)?;
 
     insert_items(tx, &tenant, &dataset, &created).await?;
-    let deleted = serde_json::to_string(&ItemRevision::deleted(version))
-        .map_err(|err| Error::internal("cannot serialize an item revision").with_source(err))?;
     let changed = u64::try_from(built.len() + delete.len()).unwrap_or(u64::MAX);
-    built.extend(delete.iter().map(|id| Built {
-        id: id.clone(),
-        update: false,
-        deleted: true,
-        size: 0,
-        record: deleted.clone(),
-    }));
+    for id in delete {
+        built.push(BuiltRevision::deleted(id.clone(), version)?);
+    }
     insert_revisions(tx, &tenant, &dataset, version, &built).await?;
     tx.execute(
         "INSERT INTO krusta_dataset_versions \
@@ -607,7 +551,7 @@ impl DatasetStore for PostgresStore {
             let now = Timestamp::now();
             let id = dataset.clone();
             let upsert = owned.upsert;
-            let built = blocking(move || build(&id, upsert, false, version, now)).await?;
+            let built = blocking(move || build_revisions(&id, upsert, false, version, now)).await?;
             apply(tx, stored, built, &owned.delete, version, now).await?;
             Ok(version)
         })
@@ -633,7 +577,7 @@ impl DatasetStore for PostgresStore {
             let owned = items.to_vec();
             let built = blocking(move || {
                 check_import(&owned)?;
-                build(&id, owned, true, version, now)
+                build_revisions(&id, owned, true, version, now)
             })
             .await?;
             apply(tx, stored, built, &[], version, now).await?;

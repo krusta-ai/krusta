@@ -352,6 +352,99 @@ pub fn at_item(index: usize, err: Error) -> Error {
     Error::new(err.code(), format!("item {index}: {}", err.message())).with_source(err)
 }
 
+/// One revision of a write, built and serialized before a store takes its lock or
+/// transaction: CPU work that SQL stores run on the blocking pool (AGENTS.md rule 13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltRevision {
+    /// The item it writes.
+    pub id: DatasetItemId,
+    /// Whether it updates an item the caller named, rather than creating one.
+    pub update: bool,
+    /// Whether it deletes the item.
+    pub deleted: bool,
+    /// The item's size, which counts towards [`MAX_DATASET_ITEM_BYTES`]; 0 for a deletion.
+    pub size: u64,
+    /// The [`ItemRevision`] as JSON.
+    pub record: String,
+}
+
+impl BuiltRevision {
+    /// The deletion of `id` at `version`.
+    ///
+    /// # Errors
+    ///
+    /// `internal` if the revision cannot be serialized.
+    pub fn deleted(id: DatasetItemId, version: DatasetVersion) -> Result<Self> {
+        Ok(Self {
+            id,
+            update: false,
+            deleted: true,
+            size: 0,
+            record: revision_json(&ItemRevision::deleted(version))?,
+        })
+    }
+}
+
+/// Builds the revisions of `upsert` at `version`, written at `now`: an item with an id is
+/// an update unless `keep_ids` (an import), and an item without one gets a generated id.
+/// The first failure keeps its code and names the item's index ([`at_item`]).
+///
+/// ```
+/// use krusta_core::dataset::{DatasetVersion, NewItem, build_revisions};
+/// use krusta_core::id::DatasetId;
+/// use krusta_core::time::Timestamp;
+/// use serde_json::json;
+///
+/// let dataset = DatasetId::generate();
+/// let items = [NewItem::new(json!("a"))];
+/// let built = build_revisions(&dataset, items, false, DatasetVersion::FIRST, Timestamp::now())?;
+/// assert!(!built[0].update && !built[0].deleted);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// `invalid_input` for an item that is not valid, `internal` if a revision cannot be
+/// serialized.
+pub fn build_revisions(
+    dataset: &DatasetId,
+    upsert: impl IntoIterator<Item = NewItem>,
+    keep_ids: bool,
+    version: DatasetVersion,
+    now: Timestamp,
+) -> Result<Vec<BuiltRevision>> {
+    upsert
+        .into_iter()
+        .enumerate()
+        .map(|(index, new)| {
+            let at = |err| at_item(index, err);
+            let update = new.id.is_some() && !keep_ids;
+            let id = new.id.clone().unwrap_or_else(DatasetItemId::generate);
+            let (item, size) =
+                DatasetItem::from_new_sized(new, id.clone(), dataset.clone(), version, now)
+                    .map_err(at)?;
+            let revision = if update {
+                ItemRevision::updated(item)
+            } else {
+                ItemRevision::created(item)
+            };
+            Ok(BuiltRevision {
+                id,
+                update,
+                deleted: false,
+                size: u64::try_from(size).unwrap_or(u64::MAX),
+                record: revision_json(&revision)?,
+            })
+        })
+        .collect()
+}
+
+/// `revision` as JSON; a failure is our bug (`internal`).
+fn revision_json(revision: &ItemRevision) -> Result<String> {
+    serde_json::to_string(revision)
+        .map_err(|err| Error::internal("cannot serialize an item revision").with_source(err))
+}
+
 /// What `create_dataset` takes: the fields a caller chooses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
@@ -1780,6 +1873,7 @@ const _: () = {
     assert_send_sync::<NewItem>();
     assert_send_sync::<ItemWrite>();
     assert_send_sync::<ItemMatcher>();
+    assert_send_sync::<BuiltRevision>();
     assert_send_sync::<SnapshotItems<&[u8]>>();
 };
 
