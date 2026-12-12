@@ -500,11 +500,12 @@ impl DatasetStore for MemoryDatasetStore {
             });
         };
         let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut matcher = filter.matcher();
         let items = stored
             .items
             .range((start, Bound::Unbounded))
             .filter_map(|(_, item)| item.item_at(version))
-            .filter(|item| filter.matches(item))
+            .filter(|item| matcher.matches(item))
             .cloned();
         Ok(page_of(items, page, |item| item.id.to_string()))
     }

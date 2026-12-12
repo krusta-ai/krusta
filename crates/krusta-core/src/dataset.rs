@@ -1203,28 +1203,68 @@ impl ItemFilter {
     /// # Ok::<(), serde_json::Error>(())
     /// ```
     pub fn matches(&self, item: &DatasetItem) -> bool {
+        self.matcher().matches(item)
+    }
+
+    /// The filter prepared for a search over many items: the search text is lowercased
+    /// once, and one scratch buffer is reused for every value. Stores build one per search
+    /// and call [`ItemMatcher::matches`] on each item; the result is the same as
+    /// [`matches`](Self::matches).
+    ///
+    /// ```
+    /// use krusta_core::dataset::{DatasetItem, ItemFilter};
+    /// use serde_json::json;
+    ///
+    /// let item: DatasetItem = serde_json::from_value(json!({
+    ///     "id": "dsi_1", "dataset_id": "ds_1", "version": 1,
+    ///     "input": "Refund WINDOW?", "source": {"type": "manual"}, "created_at": 0
+    /// }))?;
+    /// let mut matcher = ItemFilter::text("window").matcher();
+    /// assert!(matcher.matches(&item));
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    pub fn matcher(&self) -> ItemMatcher {
+        ItemMatcher {
+            source: self.source,
+            needle: self.text.as_deref().map(str::to_ascii_lowercase),
+            lower: String::new(),
+        }
+    }
+}
+
+/// An [`ItemFilter`] prepared for a search over many items ([`ItemFilter::matcher`]): the
+/// search text is already lowercased, and the matcher keeps a scratch buffer, so matching
+/// an item allocates nothing once the buffer has grown to the longest value.
+#[derive(Debug, Clone)]
+pub struct ItemMatcher {
+    source: Option<ItemSourceKind>,
+    /// The search text, lowercased (ASCII).
+    needle: Option<String>,
+    /// Scratch space for each lowercased value; keeps its capacity between items.
+    lower: String,
+}
+
+impl ItemMatcher {
+    /// Whether `item` matches, by the rules of [`ItemFilter`]'s fields.
+    pub fn matches(&mut self, item: &DatasetItem) -> bool {
         if let Some(kind) = self.source
             && item.source.kind() != Some(kind)
         {
             return false;
         }
-        let Some(text) = &self.text else {
+        let Some(needle) = &self.needle else {
             return true;
         };
-        // The needle is lowercased once per item, and each string into one buffer reused
-        // for every value of the item, so the search keeps `str::contains`'s fast, linear
-        // matching without an allocation per value.
-        let needle = text.to_ascii_lowercase();
-        let mut lower = String::new();
-        contains_text(&item.input, &needle, &mut lower)
+        let lower = &mut self.lower;
+        contains_text(&item.input, needle, lower)
             || item
                 .ground_truth
                 .as_ref()
-                .is_some_and(|value| contains_text(value, &needle, &mut lower))
+                .is_some_and(|value| contains_text(value, needle, lower))
             || item
                 .metadata
                 .values()
-                .any(|value| contains_text(value, &needle, &mut lower))
+                .any(|value| contains_text(value, needle, lower))
     }
 }
 
@@ -2385,6 +2425,37 @@ mod tests {
         let err = build(json!("x".repeat(MAX_ITEM_BYTES))).unwrap_err();
         assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
         assert!(err.message().starts_with("a serialized item is at most"));
+    }
+
+    #[test]
+    fn a_prepared_matcher_agrees_with_matches_across_items() {
+        let build = |input| {
+            DatasetItem::from_new(
+                NewItem::new(input),
+                DatasetItemId::generate(),
+                DatasetId::generate(),
+                DatasetVersion::FIRST,
+                Timestamp(0),
+            )
+            .unwrap()
+        };
+        // A long value first, so the scratch buffer is reused for shorter ones after it.
+        let items = [
+            build(json!("x".repeat(500))),
+            build(json!("Refund WINDOW")),
+            build(json!("win")),
+            build(json!({"q": ["nested", "WiNdOw"]})),
+        ];
+        for filter in [
+            ItemFilter::text("window"),
+            ItemFilter::default(),
+            ItemFilter::text("window").with_source(ItemSourceKind::Trace),
+        ] {
+            let mut matcher = filter.matcher();
+            for item in &items {
+                assert_eq!(matcher.matches(item), filter.matches(item), "{filter:?}");
+            }
+        }
     }
 
     #[test]
