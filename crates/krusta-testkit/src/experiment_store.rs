@@ -62,6 +62,7 @@ where
     results_need_a_live_experiment(make()).await;
     list_item_results_pages_by_item(make()).await;
     large_results_page_by_bytes(make()).await;
+    an_oversized_result_pages_alone(make()).await;
     item_results_since_reads_by_seq(make()).await;
     delete_removes_results(make()).await;
     purge_keeps_trace_ids_in_a_tombstone(make()).await;
@@ -675,6 +676,44 @@ async fn large_results_page_by_bytes(store: impl ExperimentStore) {
     assert!(pages > 1, "the byte budget cuts the first page");
     let expected: Vec<_> = (0..count).map(|n| format!("item_{n:02}")).collect();
     assert_eq!(ids, expected);
+}
+
+/// A result larger than the whole budget makes a page on its own, and the cursor still
+/// reaches the results after it.
+async fn an_oversized_result_pages_alone(store: impl ExperimentStore) {
+    let a = tenant("experiment-results-oversized");
+    let stored = experiment(&a, "exp_1", "ds_1", 1_000);
+    create_running(&store, &stored).await;
+    let mut huge = result("exp_1", "item_0", None);
+    huge.output = Some(serde_json::Value::String("x".repeat(MAX_PAGE_BYTES + 10)));
+    store.put_item_result(&a, &huge).await.expect("put");
+    for id in ["item_1", "item_2"] {
+        store
+            .put_item_result(&a, &result("exp_1", id, None))
+            .await
+            .expect("put");
+    }
+
+    let first = store
+        .list_item_results(&a, &stored.id, &PageRequest::first(100))
+        .await
+        .expect("list");
+    assert_eq!(first.items.len(), 1, "the oversized result alone");
+    let page = PageRequest {
+        limit: 100,
+        cursor: Some(
+            first
+                .next_cursor
+                .expect("a next page after the oversized result"),
+        ),
+    };
+    let rest = store
+        .list_item_results(&a, &stored.id, &page)
+        .await
+        .expect("list the rest");
+    let ids: Vec<_> = rest.items.iter().map(|r| r.item_id.to_string()).collect();
+    assert_eq!(ids, ["item_1", "item_2"]);
+    assert_eq!(rest.next_cursor, None);
 }
 
 async fn list_item_results_pages_by_item(store: impl ExperimentStore) {

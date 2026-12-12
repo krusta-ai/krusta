@@ -21,10 +21,11 @@ use crate::{Error, Result};
 /// Largest page any backend must return.
 pub const MAX_PAGE_SIZE: u32 = 1000;
 
-/// Most bytes of JSON in one page of large records (dataset items, item revisions and
-/// experiment results, each up to 1 MiB): 8 MiB, half the Rust client's default response
-/// cap. A page stops before it would pass this, even with fewer than `limit` items, and
-/// answers a `next_cursor`; it always holds at least one item. See
+/// Most bytes of JSON in one page of large records (dataset items and item revisions, each
+/// up to 1 MiB, and experiment results, which hold outputs of any size): 8 MiB, half the
+/// Rust client's default response cap. A page stops before it would pass this, even with
+/// fewer than `limit` items, and answers a `next_cursor`; it always holds at least one
+/// item, so a single result larger than the budget makes a page on its own. See
 /// [`PageRequest::split_overfetch_sized`].
 pub const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -745,6 +746,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::ErrorCode;
 
     #[test]
     fn a_sized_page_keeps_one_oversized_row_and_stops_at_the_limit() {
@@ -758,7 +760,6 @@ mod tests {
         let (rows, next) = page.split_overfetch_sized(Vec::<(i64, usize)>::new(), cursor);
         assert_eq!((rows, next), (Vec::new(), None));
     }
-    use crate::ErrorCode;
 
     #[test]
     fn an_invalid_message_cursor_keeps_the_parse_error_as_source() {

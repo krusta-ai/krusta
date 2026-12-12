@@ -575,9 +575,10 @@ impl DatasetStore for SqliteStore {
                 let mut items = Vec::new();
                 let mut bytes = 0usize;
                 let mut matcher = filter.matcher();
-                // Stops at a page and one more, or once the matches pass the byte budget.
+                // Stops at a page and one more, or once the matches pass the byte budget
+                // (after two, so an oversized first item still gets a next cursor).
                 while items.len() <= limit
-                    && bytes <= MAX_PAGE_BYTES
+                    && (bytes <= MAX_PAGE_BYTES || items.len() < 2)
                     && let Some(row) = rows.next().map_err(Error::backend)?
                 {
                     let record = get::<String>(row, 0)?;

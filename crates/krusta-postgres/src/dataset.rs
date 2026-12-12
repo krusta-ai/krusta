@@ -728,7 +728,7 @@ impl DatasetStore for PostgresStore {
                     last = get(row, 0)?;
                     records.push(get::<String>(row, 1)?);
                 }
-                let wanted = limit + 1 - items.len();
+                let (have, wanted) = (items.len(), limit + 1 - items.len());
                 let (matched, used, total) = blocking(move || {
                     let mut matched = Vec::new();
                     for record in records {
@@ -736,7 +736,10 @@ impl DatasetStore for PostgresStore {
                         if search.matches(&item) {
                             bytes = bytes.saturating_add(record.len());
                             matched.push((item, record.len()));
-                            if matched.len() == wanted || bytes > MAX_PAGE_BYTES {
+                            // Past the budget after two matches, so an oversized first
+                            // item still gets a next cursor.
+                            let past = bytes > MAX_PAGE_BYTES && have + matched.len() >= 2;
+                            if matched.len() == wanted || past {
                                 break;
                             }
                         }
@@ -746,7 +749,7 @@ impl DatasetStore for PostgresStore {
                 .await?;
                 (search, bytes) = (used, total);
                 items.extend(matched);
-                if items.len() > limit || bytes > MAX_PAGE_BYTES {
+                if items.len() > limit || (bytes > MAX_PAGE_BYTES && items.len() >= 2) {
                     return Ok(items);
                 }
                 if !full {
