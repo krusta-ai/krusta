@@ -34,7 +34,7 @@ use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::{Json, ToSql};
 
-use crate::{PostgresStore, db_error, get, pool_error};
+use crate::{PostgresStore, blocking, db_error, get, pool_error};
 
 /// The server's clock in milliseconds, as leases use it.
 const NOW: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::BIGINT";
@@ -159,14 +159,36 @@ fn decode_result(text: &str) -> Result<ItemResult> {
     })
 }
 
-/// A result read from `record` (column 0), `output` (column 1, may be NULL) and `seq`
-/// (column 2).
-fn result_from_row(row: &Row) -> Result<ItemResult> {
-    let Json(mut result): Json<ItemResult> = get(row, 0)?;
-    let output: Option<Json<Value>> = get(row, 1)?;
-    result.output = output.map(|Json(value)| value);
-    result.seq = stored_seq(get(row, 2)?)?;
-    Ok(result)
+/// A stored result as text: `record` (column 0), `output` (column 1, may be NULL) and
+/// `seq` (column 2). Decoding it is CPU work for the blocking pool ([`decode_results`]).
+type StoredResult = (String, Option<String>, i64);
+
+/// The columns `SELECT record::text, output::text, seq` reads.
+fn stored_result(row: &Row) -> Result<StoredResult> {
+    Ok((get(row, 0)?, get(row, 1)?, get(row, 2)?))
+}
+
+/// Decodes stored results on the blocking pool: outputs can be large, and a page holds up
+/// to 1001 of them. Text that does not decode is corrupt data (`backend`).
+async fn decode_results(rows: Vec<StoredResult>) -> Result<Vec<ItemResult>> {
+    blocking(move || {
+        rows.into_iter()
+            .map(|(record, output, seq)| {
+                let mut result = decode_result(&record)?;
+                result.output = output
+                    .map(|text| {
+                        serde_json::from_str::<Value>(&text).map_err(|err| {
+                            Error::new(ErrorCode::Backend, "corrupt item output in Postgres")
+                                .with_source(err)
+                        })
+                    })
+                    .transpose()?;
+                result.seq = stored_seq(seq)?;
+                Ok(result)
+            })
+            .collect()
+    })
+    .await
 }
 
 #[async_trait]
@@ -487,7 +509,7 @@ impl ExperimentStore for PostgresStore {
         let client = self.pool().get().await.map_err(pool_error)?;
         let rows = client
             .query(
-                "SELECT record, output, seq FROM krusta_experiment_results \
+                "SELECT record::text, output::text, seq FROM krusta_experiment_results \
                  WHERE tenant_id = $1 AND experiment_id = $2 AND item_id > $3 \
                  ORDER BY item_id LIMIT $4",
                 &[
@@ -499,10 +521,9 @@ impl ExperimentStore for PostgresStore {
             )
             .await
             .map_err(db_error)?;
-        let rows = rows
-            .iter()
-            .map(result_from_row)
-            .collect::<Result<Vec<_>>>()?;
+        let stored = rows.iter().map(stored_result).collect::<Result<Vec<_>>>()?;
+        drop((rows, client));
+        let rows = decode_results(stored).await?;
         let (items, next_cursor) = page.split_overfetch(rows, |last| last.item_id.to_string());
         Ok(Page { items, next_cursor })
     }
@@ -519,7 +540,7 @@ impl ExperimentStore for PostgresStore {
         let client = self.pool().get().await.map_err(pool_error)?;
         let rows = client
             .query(
-                "SELECT record, output, seq FROM krusta_experiment_results \
+                "SELECT record::text, output::text, seq FROM krusta_experiment_results \
                  WHERE tenant_id = $1 AND experiment_id = $2 AND seq > $3 \
                  ORDER BY seq LIMIT $4",
                 &[
@@ -531,7 +552,9 @@ impl ExperimentStore for PostgresStore {
             )
             .await
             .map_err(db_error)?;
-        rows.iter().map(result_from_row).collect()
+        let stored = rows.iter().map(stored_result).collect::<Result<Vec<_>>>()?;
+        drop((rows, client));
+        decode_results(stored).await
     }
 
     async fn purge_item_results(

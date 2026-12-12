@@ -29,7 +29,7 @@ use krusta_core::{Error, ErrorCode, Result};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Json;
 
-use crate::{PostgresStore, db_error, get, pool_error};
+use crate::{PostgresStore, blocking, db_error, get, pool_error};
 
 /// Most items one `INSERT` writes.
 const CHUNK_ITEMS: usize = 1000;
@@ -67,15 +67,6 @@ fn unique_error(err: tokio_postgres::Error, what: &str) -> Error {
     } else {
         db_error(err)
     }
-}
-
-/// Runs CPU-heavy work on the blocking thread pool.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work).await.map_err(|err| {
-        Error::internal("dataset work on the blocking pool failed").with_source(err)
-    })?
 }
 
 /// The item of a stored revision, read as text; text that does not decode, or a revision
