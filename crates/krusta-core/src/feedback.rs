@@ -292,6 +292,25 @@ pub enum ScoreSourceKind {
 }
 
 impl ScoreSourceKind {
+    /// Every kind this version knows, in declaration order. SQL stores build their list of
+    /// known source names from it
+    /// ([`known_score_source_or_null`](crate::observe::sql::known_score_source_or_null)),
+    /// so a record written by a newer version (a source this version does not know) is
+    /// told apart without a list that can drift. A slice, so a new kind is not a breaking
+    /// change.
+    ///
+    /// ```
+    /// use krusta_core::feedback::ScoreSourceKind;
+    ///
+    /// assert!(ScoreSourceKind::ALL.contains(&ScoreSourceKind::Feedback));
+    /// ```
+    pub const ALL: &'static [Self] = &[
+        Self::Experiment,
+        Self::Online,
+        Self::Feedback,
+        Self::Annotation,
+    ];
+
     /// The wire name (`experiment`, `online`, `feedback`, `annotation`), for stores that
     /// keep the kind in a column.
     ///
@@ -856,6 +875,30 @@ impl ScoreUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_lists_every_source_kind_once() {
+        // A new kind fails to compile here until it gets an arm, which checks it is in `ALL`.
+        let listed = |kind: ScoreSourceKind| match kind {
+            ScoreSourceKind::Experiment
+            | ScoreSourceKind::Online
+            | ScoreSourceKind::Feedback
+            | ScoreSourceKind::Annotation => ScoreSourceKind::ALL.contains(&kind),
+        };
+        for kind in [
+            ScoreSourceKind::Experiment,
+            ScoreSourceKind::Online,
+            ScoreSourceKind::Feedback,
+            ScoreSourceKind::Annotation,
+        ] {
+            assert!(listed(kind), "{kind:?} is missing from ALL");
+        }
+        let names: std::collections::BTreeSet<_> = ScoreSourceKind::ALL
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect();
+        assert_eq!(names.len(), ScoreSourceKind::ALL.len(), "no kind twice");
+    }
 
     fn name(name: &str) -> ScorerName {
         ScorerName::try_from(name).unwrap()
