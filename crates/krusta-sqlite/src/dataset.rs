@@ -5,10 +5,14 @@
 //! Every write runs in one `BEGIN IMMEDIATE` transaction, so writes to a dataset are
 //! serialized and each gets the next version; any error rolls the whole write back. Items
 //! are validated, built and serialized on the blocking thread pool before the write takes
-//! the connection lock, for the version and time the write expects; when another call
-//! took them meanwhile, the write writes nothing and builds again. Item search runs in Rust with [`ItemFilter::matches`], over the
-//! items in id order, so it gives exactly the answer of every other backend: raw records
-//! are read in batches under the lock and decoded and filtered off it.
+//! the connection lock, for the version the write expects; when another write took it
+//! meanwhile, the write writes nothing and builds again. A write is never timed before
+//! the dataset's `updated_at`, even if the clock goes back.
+//!
+//! Item search runs in Rust with [`ItemFilter::matches`], over the items in id order, so it
+//! gives exactly the answer of every other backend: raw records are read in batches under
+//! the lock and decoded and filtered off it. Each batch is its own read, so a dataset
+//! deleted or an item hidden during a search can end it with a short last page.
 
 use std::sync::Arc;
 
@@ -342,7 +346,8 @@ fn apply(
     .map_err(Error::backend)?;
     stored.dataset.latest_version = Some(version);
     stored.dataset.item_count = items;
-    stored.dataset.updated_at = now;
+    // `now` was taken before the lock: an update that committed since keeps its later time.
+    stored.dataset.updated_at = stored.dataset.updated_at.max(now);
     stored.bytes = bytes;
     save_dataset(conn, &stored)
 }
@@ -379,9 +384,9 @@ fn sized_paged<T>(
 enum Attempt {
     /// Written as this version.
     Done(DatasetVersion),
-    /// Built for a version or a time that a concurrent call took (nothing was written);
-    /// the latest version now.
-    Stale(Option<DatasetVersion>),
+    /// Built for a version that a concurrent write took (nothing was written): the
+    /// latest version and `updated_at` now.
+    Stale(Option<DatasetVersion>, Timestamp),
 }
 
 /// The `conflict` of a write whose `expected_version` is not the dataset's `latest`.
@@ -409,16 +414,19 @@ fn already_imported(dataset: &DatasetId) -> Error {
 }
 
 impl SqliteStore {
-    /// The latest version of the dataset, `None` before its first write; `not_found` when
-    /// the dataset is missing.
+    /// The latest version of the dataset (`None` before its first write) and its
+    /// `updated_at`; `not_found` when the dataset is missing.
     async fn latest_version(
         &self,
         tenant: &TenantId,
         dataset: &DatasetId,
-    ) -> Result<Option<DatasetVersion>> {
+    ) -> Result<(Option<DatasetVersion>, Timestamp)> {
         let (tenant, dataset) = (tenant.clone(), dataset.clone());
-        self.call(move |conn| Ok(require(conn, &tenant, &dataset)?.dataset.latest_version))
-            .await
+        self.call(move |conn| {
+            let stored = require(conn, &tenant, &dataset)?;
+            Ok((stored.dataset.latest_version, stored.dataset.updated_at))
+        })
+        .await
     }
 }
 
@@ -564,17 +572,19 @@ impl DatasetStore for SqliteStore {
     ) -> Result<DatasetVersion> {
         // The version the write expects to get, read without holding the lock while the
         // items are built for it.
-        let mut latest = self.latest_version(tenant, dataset).await?;
+        let (mut latest, mut updated_at) = self.latest_version(tenant, dataset).await?;
         let write = Arc::new(write.clone());
         {
             let write = Arc::clone(&write);
             off_lock(move || write.validate()).await?;
         }
-        // Each stale attempt means another write committed, so the loop always ends.
+        // Each stale attempt means another write committed, so the loop always ends. The
+        // time never goes back past `updated_at`, even if the clock does, so versions are
+        // timed in order.
         loop {
             check_expected(&write, latest, dataset)?;
             let guess = latest.map_or(Ok(DatasetVersion::FIRST), DatasetVersion::next)?;
-            let now = Timestamp::now();
+            let now = Timestamp::now().max(updated_at);
             let built = {
                 let (id, write) = (dataset.clone(), Arc::clone(&write));
                 off_lock(move || build_write(&id, write.upsert.iter().cloned(), guess, now)).await?
@@ -587,11 +597,10 @@ impl DatasetStore for SqliteStore {
                     check_expected(&write, current, &dataset)?;
                     let version =
                         current.map_or(Ok(DatasetVersion::FIRST), DatasetVersion::next)?;
-                    // Built for the version and the time this write would have; a write
-                    // or an update that committed meanwhile makes it stale, and nothing
-                    // is written then.
-                    if version != guess || stored.dataset.updated_at > now {
-                        return Ok(Attempt::Stale(current));
+                    // Built for the version this write would get; a write that committed
+                    // meanwhile makes it stale, and nothing is written then.
+                    if version != guess {
+                        return Ok(Attempt::Stale(current, stored.dataset.updated_at));
                     }
                     apply(tx, stored, &built, &write.delete, version, now)?;
                     Ok(Attempt::Done(version))
@@ -599,7 +608,7 @@ impl DatasetStore for SqliteStore {
                 .await?;
             match outcome {
                 Attempt::Done(version) => return Ok(version),
-                Attempt::Stale(current) => latest = current,
+                Attempt::Stale(current, at) => (latest, updated_at) = (current, at),
             }
         }
     }
@@ -611,7 +620,8 @@ impl DatasetStore for SqliteStore {
         items: &[NewItem],
     ) -> Result<DatasetVersion> {
         let version = DatasetVersion::FIRST;
-        if self.latest_version(tenant, dataset).await?.is_some() {
+        let (latest, updated_at) = self.latest_version(tenant, dataset).await?;
+        if latest.is_some() {
             return Err(already_imported(dataset));
         }
         check_import_len(items.len())?;
@@ -620,33 +630,23 @@ impl DatasetStore for SqliteStore {
             let items = Arc::clone(&items);
             off_lock(move || check_import(&items)).await?;
         }
-        // Each stale attempt means another call changed the dataset, so the loop ends.
-        loop {
-            let now = Timestamp::now();
-            let built = {
-                let (id, items) = (dataset.clone(), Arc::clone(&items));
-                off_lock(move || build_import(&id, items.iter().cloned(), version, now)).await?
-            };
-            let (tenant, dataset) = (tenant.clone(), dataset.clone());
-            let outcome = self
-                .write(move |tx| {
-                    let stored = require(tx, &tenant, &dataset)?;
-                    // Checked again under the lock: another import may have won meanwhile.
-                    if stored.dataset.latest_version.is_some() {
-                        return Err(already_imported(&dataset));
-                    }
-                    // An update committed a later time while the items were built.
-                    if stored.dataset.updated_at > now {
-                        return Ok(Attempt::Stale(None));
-                    }
-                    apply(tx, stored, &built, &[], version, now)?;
-                    Ok(Attempt::Done(version))
-                })
-                .await?;
-            if let Attempt::Done(version) = outcome {
-                return Ok(version);
+        // Never timed before the dataset's last change, even if the clock went back.
+        let now = Timestamp::now().max(updated_at);
+        let built = {
+            let (id, items) = (dataset.clone(), Arc::clone(&items));
+            off_lock(move || build_import(&id, items.iter().cloned(), version, now)).await?
+        };
+        let (tenant, dataset) = (tenant.clone(), dataset.clone());
+        self.write(move |tx| {
+            let stored = require(tx, &tenant, &dataset)?;
+            // Checked again under the lock: another import may have won meanwhile.
+            if stored.dataset.latest_version.is_some() {
+                return Err(already_imported(&dataset));
             }
-        }
+            apply(tx, stored, &built, &[], version, now)?;
+            Ok(version)
+        })
+        .await
     }
 
     async fn get_item(

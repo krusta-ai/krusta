@@ -1431,6 +1431,7 @@ impl ItemSearch {
     }
 
     /// Whether the search has what the page needs; a store stops reading then.
+    #[must_use]
     pub fn is_done(&self) -> bool {
         self.items.len() >= self.wanted || (self.bytes > MAX_PAGE_BYTES && self.items.len() >= 2)
     }

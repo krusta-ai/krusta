@@ -713,3 +713,65 @@ async fn concurrent_journal_writes_across_connections_let_exactly_one_win() {
         }
     }
 }
+
+/// A write or an import into a dataset whose `updated_at` is later than the clock (a
+/// clock that went back) is timed at that `updated_at`, at once: version times stay in
+/// order and the write does not wait for the clock.
+#[tokio::test]
+async fn dataset_writes_never_go_back_in_time() {
+    use krusta_core::connector::DatasetStore;
+    use krusta_core::dataset::{ItemWrite, NewDataset, NewItem};
+    use krusta_core::id::DatasetName;
+
+    let db = TempDb::new();
+    let store = SqliteStore::open(&db.path).await.unwrap();
+    let tenant = TenantId::local();
+    let ahead = Timestamp(Timestamp::now().0 + 60_000);
+    let set_ahead = || {
+        let conn = rusqlite::Connection::open(&db.path).unwrap();
+        conn.execute(
+            "UPDATE krusta_datasets SET record = json_set(record, '$.updated_at', ?1)",
+            [ahead.0],
+        )
+        .unwrap();
+    };
+    let wait = std::time::Duration::from_secs(5);
+
+    let imported = store
+        .create_dataset(
+            &tenant,
+            &NewDataset::new(DatasetName::try_from("a").unwrap()),
+        )
+        .await
+        .unwrap();
+    set_ahead();
+    tokio::time::timeout(
+        wait,
+        store.import_items(&tenant, &imported.id, &[NewItem::new(serde_json::json!(1))]),
+    )
+    .await
+    .expect("the import waited for the clock")
+    .unwrap();
+
+    let written = store
+        .create_dataset(
+            &tenant,
+            &NewDataset::new(DatasetName::try_from("b").unwrap()),
+        )
+        .await
+        .unwrap();
+    set_ahead();
+    let write = ItemWrite::default().with_upsert(vec![NewItem::new(serde_json::json!(2))]);
+    tokio::time::timeout(wait, store.write_items(&tenant, &written.id, &write))
+        .await
+        .expect("the write waited for the clock")
+        .unwrap();
+
+    for dataset in [&imported.id, &written.id] {
+        let versions = store
+            .list_versions(&tenant, dataset, &PageRequest::first(10))
+            .await
+            .unwrap();
+        assert!(versions.items[0].created_at >= ahead, "{dataset}");
+    }
+}
