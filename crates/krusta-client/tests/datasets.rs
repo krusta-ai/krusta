@@ -191,3 +191,180 @@ async fn server_errors_keep_their_codes() {
             .is_none()
     );
 }
+
+/// Exports every item of `snapshot`, failing on the first error.
+async fn collect_items(
+    snapshot: krusta_client::SnapshotStream,
+) -> krusta_core::Result<Vec<krusta_core::dataset::DatasetItem>> {
+    use futures_util::TryStreamExt;
+    snapshot.try_collect().await
+}
+
+#[tokio::test]
+async fn a_snapshot_exports_and_imports_again() {
+    let client = start(false).await;
+    let source = client
+        .create_dataset(&NewDataset::new(DatasetName::try_from("faq").unwrap()))
+        .await
+        .unwrap();
+    let write = ItemWrite::default().with_upsert(
+        (0..1000)
+            .map(|n| NewItem::new(json!(format!("question {n}"))))
+            .collect(),
+    );
+    client.write_dataset_items(&source.id, write).await.unwrap();
+    let delete = ItemWrite::default().with_upsert(vec![NewItem::new(json!("late"))]);
+    let v2 = client
+        .write_dataset_items(&source.id, delete)
+        .await
+        .unwrap();
+
+    // An older version exports only its items.
+    let old = client
+        .export_dataset_snapshot(&source.id, Some(DatasetVersion::FIRST))
+        .await
+        .unwrap();
+    assert_eq!(old.header().version, DatasetVersion::FIRST);
+    assert_eq!(old.header().item_count, 1000);
+    assert_eq!(collect_items(old).await.unwrap().len(), 1000);
+
+    let snapshot = client
+        .export_dataset_snapshot(&source.id, None)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.header().version, v2);
+    let header = snapshot.header().clone();
+    let items = collect_items(snapshot).await.unwrap();
+    // 1001 items: more than one page of the store.
+    assert_eq!(items.len(), 1001);
+    assert!(
+        items.windows(2).all(|pair| pair[0].id < pair[1].id),
+        "in id order"
+    );
+
+    // Written back with the core writer, it imports into an empty dataset.
+    let mut body = Vec::new();
+    krusta_core::dataset::Snapshot::write(&header, items.clone(), &mut body).unwrap();
+    let copy = client
+        .create_dataset(&NewDataset::new(DatasetName::try_from("copy").unwrap()))
+        .await
+        .unwrap();
+    let version = client
+        .import_dataset_snapshot(&copy.id, body.clone())
+        .await
+        .unwrap();
+    assert_eq!(version, DatasetVersion::FIRST);
+    let copied = collect_items(
+        client
+            .export_dataset_snapshot(&copy.id, None)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let ids = |items: &[krusta_core::dataset::DatasetItem]| -> Vec<DatasetItemId> {
+        items.iter().map(|item| item.id.clone()).collect()
+    };
+    assert_eq!(ids(&copied), ids(&items));
+
+    // A dataset with a version already refuses an import.
+    let err = client
+        .import_dataset_snapshot(&copy.id, body)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict);
+    // So does an oversized one, before it is sent.
+    let huge = vec![b' '; krusta_core::dataset::MAX_SNAPSHOT_BYTES + 1];
+    let err = client
+        .import_dataset_snapshot(&copy.id, huge)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    // A missing dataset is `not_found` before any byte of the export.
+    let err = client
+        .export_dataset_snapshot(&DatasetId::generate(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+}
+
+/// A server whose snapshot export answers `body`, as JSON Lines.
+async fn snapshot_server(body: Vec<u8>) -> Client {
+    use krusta_server::axum::routing::get;
+    let handler = move || {
+        let body = body.clone();
+        async move { ([("content-type", "application/x-ndjson")], body) }
+    };
+    let router = axum::Router::new().route("/v1/datasets/{id}/snapshot", get(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Client::new(&format!("http://{addr}")).unwrap()
+}
+
+/// The header line of a snapshot of one empty dataset that announces `count` items.
+fn header_line(count: u64) -> Vec<u8> {
+    use krusta_core::dataset::{Dataset, SnapshotHeader};
+    use krusta_core::id::TenantId;
+    use krusta_core::time::Timestamp;
+    let dataset = Dataset::create(
+        TenantId::local(),
+        DatasetId::generate(),
+        NewDataset::new(DatasetName::try_from("faq").unwrap()),
+        Timestamp(0),
+    )
+    .unwrap();
+    let mut line =
+        serde_json::to_vec(&SnapshotHeader::new(dataset, DatasetVersion::FIRST, count)).unwrap();
+    line.push(b'\n');
+    line
+}
+
+#[tokio::test]
+async fn a_snapshot_line_over_the_cap_ends_the_export() {
+    let mut body = header_line(1);
+    body.extend(vec![b'x'; krusta_core::dataset::MAX_ITEM_BYTES + 1]);
+    body.push(b'\n');
+    let client = snapshot_server(body).await;
+    let snapshot = client
+        .export_dataset_snapshot(&DatasetId::generate(), None)
+        .await
+        .unwrap();
+    let err = collect_items(snapshot).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("longer than"), "{err}");
+}
+
+#[tokio::test]
+async fn a_cut_or_broken_snapshot_ends_with_an_error() {
+    // The header announces two items, the body ends after none.
+    let client = snapshot_server(header_line(2)).await;
+    let snapshot = client
+        .export_dataset_snapshot(&DatasetId::generate(), None)
+        .await
+        .unwrap();
+    let err = collect_items(snapshot).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("after 0 of its 2"), "{err}");
+
+    // A line that is not an item.
+    let mut body = header_line(1);
+    body.extend_from_slice(b"{\"not\": \"an item\"}\n");
+    let client = snapshot_server(body).await;
+    let snapshot = client
+        .export_dataset_snapshot(&DatasetId::generate(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_items(snapshot).await.unwrap_err().code(),
+        ErrorCode::Backend
+    );
+
+    // No header at all.
+    let client = snapshot_server(Vec::new()).await;
+    let err = client
+        .export_dataset_snapshot(&DatasetId::generate(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+}
