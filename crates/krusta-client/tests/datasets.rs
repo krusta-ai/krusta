@@ -213,11 +213,8 @@ async fn a_snapshot_exports_and_imports_again() {
             .collect(),
     );
     client.write_dataset_items(&source.id, write).await.unwrap();
-    let delete = ItemWrite::default().with_upsert(vec![NewItem::new(json!("late"))]);
-    let v2 = client
-        .write_dataset_items(&source.id, delete)
-        .await
-        .unwrap();
+    let late = ItemWrite::default().with_upsert(vec![NewItem::new(json!("late"))]);
+    let v2 = client.write_dataset_items(&source.id, late).await.unwrap();
 
     // An older version exports only its items.
     let old = client
@@ -418,6 +415,11 @@ async fn a_snapshot_is_read_by_the_rules_of_the_format() {
     body.extend(item_line("dsi_2", b"\n"));
     assert_eq!(export(body).await.unwrap_err(), ErrorCode::Backend);
 
+    // Endless blank lines at the end are cut off.
+    let mut body = header_line(0);
+    body.extend(vec![b'\n'; krusta_core::dataset::MAX_ITEM_BYTES + 2]);
+    assert_eq!(export(body).await.unwrap_err(), ErrorCode::Backend);
+
     // A format this client does not read is refused at the header.
     let mut header: serde_json::Value = serde_json::from_slice(&header_line(0)).unwrap();
     header["format_version"] = json!(2);
@@ -429,4 +431,42 @@ async fn a_snapshot_is_read_by_the_rules_of_the_format() {
     let mut body = serde_json::to_vec(&header).unwrap();
     body.push(b'\n');
     assert_eq!(export(body).await.unwrap_err(), ErrorCode::Backend);
+}
+
+#[tokio::test]
+async fn a_snapshot_export_that_stalls_times_out() {
+    use krusta_server::axum::body::Body;
+    use krusta_server::axum::routing::get;
+    let header = header_line(1);
+    let handler = move || {
+        let header = header.clone();
+        async move {
+            // The header, then nothing.
+            let first =
+                futures_util::stream::once(
+                    async move { Ok::<_, std::convert::Infallible>(header) },
+                );
+            Body::from_stream(futures_util::StreamExt::chain(
+                first,
+                futures_util::stream::pending(),
+            ))
+        }
+    };
+    let router = axum::Router::new().route("/v1/datasets/{id}/snapshot", get(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new(&format!("http://{addr}"))
+        .unwrap()
+        .with_stream_idle_timeout(std::time::Duration::from_millis(200))
+        .unwrap();
+    let snapshot = client
+        .export_dataset_snapshot(&DatasetId::generate(), None)
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), collect_items(snapshot))
+        .await
+        .expect("the client's idle limit ends the export")
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Timeout);
 }

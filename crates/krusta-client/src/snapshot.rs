@@ -40,9 +40,11 @@ impl Client {
     /// of the body, is limited by [`Client::with_stream_idle_timeout`]; the whole export
     /// has no total limit. The server answers `not_found` for a missing dataset and
     /// `invalid_input` for a dataset with no version yet or a version above the latest.
-    /// A line longer than [`MAX_ITEM_BYTES`], a line that is not an item, or a body that
-    /// ends before the header's `item_count` items (the server cut the export) ends the
-    /// stream with a `backend` error.
+    /// A missing header, an unknown format version or an `item_count` over
+    /// [`MAX_ITEMS`] fails the call with `backend`. In the stream, a line longer than
+    /// [`MAX_ITEM_BYTES`], a line that is not an item, a blank line between items, more
+    /// items than the header announces, or a body that ends before them (the server cut
+    /// the export) ends it with a `backend` error.
     ///
     /// Items are parsed into [`DatasetItem`]s, so fields this client does not know (added
     /// by a newer server) are not kept; back up with a client as new as the server.
@@ -230,6 +232,7 @@ fn items(lines: Lines, expected: u64) -> BoxStream<'static, Result<DatasetItem>>
             Err(err) => Some((Err(err), None)),
         }
     })
+    .fuse()
     .boxed()
 }
 
@@ -437,6 +440,17 @@ mod tests {
         let over = vec![b'x'; MAX_LINE_BYTES + 1];
         let err = split(&over, 64 * 1024).unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
+    }
+
+    #[test]
+    fn a_carriage_return_at_the_cap_waits_for_its_line_break() {
+        let mut splitter = LineSplitter::new();
+        let mut line = vec![b'x'; MAX_LINE_BYTES];
+        line.push(b'\r');
+        splitter.push(&line);
+        assert_eq!(splitter.next_line().unwrap(), None);
+        splitter.push(b"\n");
+        assert_eq!(splitter.next_line().unwrap().unwrap().len(), MAX_LINE_BYTES);
     }
 
     #[test]
