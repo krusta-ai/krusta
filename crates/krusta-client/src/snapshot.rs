@@ -38,9 +38,14 @@ impl Client {
     ///
     /// The call returns once the header is read. Waiting for the headers, then each read
     /// of the body, is limited by [`Client::with_stream_idle_timeout`]; the whole export
-    /// has no total limit. A line longer than [`MAX_ITEM_BYTES`], a line that is not an
-    /// item, or a body that ends before the header's `item_count` items (the server cut
-    /// the export) ends the stream with a `backend` error.
+    /// has no total limit. The server answers `not_found` for a missing dataset and
+    /// `invalid_input` for a dataset with no version yet or a version above the latest.
+    /// A line longer than [`MAX_ITEM_BYTES`], a line that is not an item, or a body that
+    /// ends before the header's `item_count` items (the server cut the export) ends the
+    /// stream with a `backend` error.
+    ///
+    /// Items are parsed into [`DatasetItem`]s, so fields this client does not know (added
+    /// by a newer server) are not kept; back up with a client as new as the server.
     ///
     /// ```no_run
     /// use futures_util::StreamExt;
@@ -84,6 +89,25 @@ impl Client {
     /// [`Snapshot::write`](krusta_core::dataset::Snapshot::write) writes it) into a dataset
     /// with no version yet, as its version 1, and returns it.
     ///
+    /// ```no_run
+    /// use futures_util::TryStreamExt;
+    /// use krusta_client::Client;
+    /// use krusta_core::dataset::Snapshot;
+    /// use krusta_core::id::DatasetId;
+    ///
+    /// # async fn run() -> krusta_core::Result<()> {
+    /// // Copies a dataset from one server to an empty dataset on another.
+    /// let (from, to) = (Client::new("http://a:4111")?, Client::new("http://b:4111")?);
+    /// let snapshot = from.export_dataset_snapshot(&DatasetId::try_from("ds_1")?, None).await?;
+    /// let header = snapshot.header().clone();
+    /// let items: Vec<_> = snapshot.try_collect().await?;
+    /// let mut body = Vec::new();
+    /// Snapshot::write(&header, items, &mut body)?;
+    /// to.import_dataset_snapshot(&DatasetId::try_from("ds_2")?, body).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// Fails with `invalid_input`, before sending, when `snapshot` is larger than
     /// [`MAX_SNAPSHOT_BYTES`]; the server answers `conflict` when the dataset already has
     /// a version. A large upload may need a longer [`Client::with_request_timeout`].
@@ -107,11 +131,13 @@ impl Client {
     }
 }
 
-/// The items of an exported dataset snapshot, as a [`Stream`] in item id order, after its
-/// [`header`](Self::header). Built by [`Client::export_dataset_snapshot`].
+/// The items of an exported dataset snapshot, as a [`Stream`] (the server sends them in
+/// item id order), after its [`header`](Self::header). Built by
+/// [`Client::export_dataset_snapshot`].
 ///
 /// The stream yields each item, then ends; or it yields one error and ends. Dropping it
 /// closes the connection, which stops the export on the server.
+#[must_use = "a snapshot stream does nothing unless polled"]
 pub struct SnapshotStream {
     header: SnapshotHeader,
     // Never locked (`get_mut` only): it makes the stream `Sync`.
@@ -183,8 +209,9 @@ struct Items {
     lines: Lines,
     expected: u64,
     read: u64,
-    /// A blank line was read: only blank lines may follow (a trailing one is allowed).
-    blank: bool,
+    /// Blank lines read: only blank lines may follow one (trailing ones are allowed), and
+    /// at most [`MAX_LINE_BYTES`] of them, so a body of endless line breaks ends.
+    blank: usize,
 }
 
 /// The items after the header: exactly `expected` of them, then the end of the body.
@@ -193,7 +220,7 @@ fn items(lines: Lines, expected: u64) -> BoxStream<'static, Result<DatasetItem>>
         lines,
         expected,
         read: 0,
-        blank: false,
+        blank: 0,
     });
     futures_util::stream::unfold(state, |state| async move {
         let mut state = state?;
@@ -219,10 +246,13 @@ async fn next_item(state: &mut Items) -> Result<Option<DatasetItem>> {
             )));
         };
         if line.is_empty() {
-            state.blank = true;
+            state.blank += 1;
+            if state.blank > MAX_LINE_BYTES {
+                return Err(bad_snapshot("the snapshot ends with too many blank lines"));
+            }
             continue;
         }
-        if state.blank {
+        if state.blank > 0 {
             return Err(bad_snapshot("the snapshot has a blank line between items"));
         }
         if state.read == state.expected {
@@ -245,9 +275,7 @@ async fn next_item(state: &mut Items) -> Result<Option<DatasetItem>> {
 struct Lines {
     response: Response,
     idle: Duration,
-    buf: Vec<u8>,
-    /// Bytes at the start of `buf` already searched for a line break.
-    searched: usize,
+    splitter: LineSplitter,
     ended: bool,
 }
 
@@ -256,8 +284,7 @@ impl Lines {
         Self {
             response,
             idle,
-            buf: Vec::new(),
-            searched: 0,
+            splitter: LineSplitter::new(),
             ended: false,
         }
     }
@@ -265,30 +292,14 @@ impl Lines {
     /// The next line, `None` at the end of the body.
     async fn next(&mut self) -> Result<Option<Vec<u8>>> {
         loop {
-            if let Some(at) = self.buf[self.searched..].iter().position(|b| *b == b'\n') {
-                let end = self.searched + at;
-                let mut line: Vec<u8> = self.buf.drain(..=end).collect();
-                self.searched = 0;
-                line.pop();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                return checked(line).map(Some);
-            }
-            self.searched = self.buf.len();
-            // A line break and a carriage return may still follow the longest line.
-            if self.buf.len() > MAX_LINE_BYTES + 1 {
-                return Err(too_long());
+            if let Some(line) = self.splitter.next_line()? {
+                return Ok(Some(line));
             }
             if self.ended {
-                if self.buf.is_empty() {
-                    return Ok(None);
-                }
-                self.searched = 0;
-                return checked(std::mem::take(&mut self.buf)).map(Some);
+                return self.splitter.finish();
             }
             match tokio::time::timeout(self.idle, self.response.chunk()).await {
-                Ok(Ok(Some(bytes))) => self.buf.extend_from_slice(&bytes),
+                Ok(Ok(Some(bytes))) => self.splitter.push(&bytes),
                 Ok(Ok(None)) => self.ended = true,
                 Ok(Err(err)) => return Err(network_error(err)),
                 Err(elapsed) => {
@@ -303,14 +314,81 @@ impl Lines {
     }
 }
 
-/// `line`, unless it is longer than [`MAX_LINE_BYTES`].
-fn checked(line: Vec<u8>) -> Result<Vec<u8>> {
+/// Splits bytes, fed in chunks of any size, into lines of at most [`MAX_LINE_BYTES`]
+/// without their line break. Linear in the bytes fed: lines are taken by offset, and the
+/// buffer is compacted once per chunk. A line over the cap fails as soon as it is longer
+/// than the cap, so the buffer never holds more than the cap and one chunk.
+struct LineSplitter {
+    buf: Vec<u8>,
+    /// Where the next line starts in `buf`.
+    start: usize,
+    /// Bytes of `buf` already searched for a line break.
+    searched: usize,
+}
+
+impl LineSplitter {
+    const fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            start: 0,
+            searched: 0,
+        }
+    }
+
+    /// Adds a chunk of the body.
+    fn push(&mut self, bytes: &[u8]) {
+        if self.start > 0 {
+            self.buf.drain(..self.start);
+            self.searched -= self.start;
+            self.start = 0;
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next complete line, `None` until a line break arrives.
+    fn next_line(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(at) = self.buf[self.searched..].iter().position(|b| *b == b'\n') else {
+            self.searched = self.buf.len();
+            // A carriage return may still come before the line break.
+            if self.buf.len() - self.start > MAX_LINE_BYTES + 1 {
+                return Err(too_long());
+            }
+            return Ok(None);
+        };
+        let end = self.searched + at;
+        let mut line = &self.buf[self.start..end];
+        if let Some(text) = line.strip_suffix(b"\r") {
+            line = text;
+        }
+        let line = checked(line)?;
+        self.start = end + 1;
+        self.searched = self.start;
+        Ok(Some(line))
+    }
+
+    /// The last line, when the body ends without a line break after it.
+    fn finish(&mut self) -> Result<Option<Vec<u8>>> {
+        let rest = &self.buf[self.start..];
+        let line = if rest.is_empty() {
+            None
+        } else {
+            Some(checked(rest)?)
+        };
+        self.buf.clear();
+        (self.start, self.searched) = (0, 0);
+        Ok(line)
+    }
+}
+
+/// A copy of `line`, unless it is longer than [`MAX_LINE_BYTES`].
+fn checked(line: &[u8]) -> Result<Vec<u8>> {
     if line.len() > MAX_LINE_BYTES {
         return Err(too_long());
     }
-    Ok(line)
+    Ok(line.to_vec())
 }
 
+/// The error of a line over [`MAX_LINE_BYTES`].
 fn too_long() -> Error {
     bad_snapshot(format!(
         "the server sent a snapshot line longer than {MAX_LINE_BYTES} bytes"
@@ -321,10 +399,65 @@ fn too_long() -> Error {
 mod tests {
     use super::*;
 
+    /// Every line of `input` fed in chunks of `size` bytes.
+    fn split(input: &[u8], size: usize) -> Result<Vec<Vec<u8>>> {
+        let mut splitter = LineSplitter::new();
+        let mut lines = Vec::new();
+        for chunk in input.chunks(size) {
+            splitter.push(chunk);
+            while let Some(line) = splitter.next_line()? {
+                lines.push(line);
+            }
+        }
+        lines.extend(splitter.finish()?);
+        Ok(lines)
+    }
+
     #[test]
-    fn a_long_line_is_refused() {
-        assert!(checked(vec![b'x'; MAX_LINE_BYTES]).is_ok());
-        let err = checked(vec![b'x'; MAX_LINE_BYTES + 1]).unwrap_err();
+    fn lines_split_at_any_chunk_boundary() {
+        let input = b"one\r\ntwo\n\nthree";
+        let expected: Vec<Vec<u8>> = vec![
+            b"one".to_vec(),
+            b"two".to_vec(),
+            Vec::new(),
+            b"three".to_vec(),
+        ];
+        for size in 1..=input.len() {
+            assert_eq!(split(input, size).unwrap(), expected, "chunks of {size}");
+        }
+        assert_eq!(split(b"last\n", 2).unwrap(), vec![b"last".to_vec()]);
+        assert_eq!(split(b"", 1).unwrap(), Vec::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn a_line_at_the_cap_passes_and_one_over_fails() {
+        let mut line = vec![b'x'; MAX_LINE_BYTES];
+        line.extend_from_slice(b"\r\n");
+        assert_eq!(split(&line, 64 * 1024).unwrap()[0].len(), MAX_LINE_BYTES);
+        let over = vec![b'x'; MAX_LINE_BYTES + 1];
+        let err = split(&over, 64 * 1024).unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
+    }
+
+    #[test]
+    fn a_line_over_the_cap_fails_before_it_ends() {
+        // Fed in small pieces with no line break: the splitter fails once the line is
+        // past the cap, without waiting for the rest.
+        let mut splitter = LineSplitter::new();
+        let piece = [b'x'; 4096];
+        let mut fed = 0;
+        let err = loop {
+            splitter.push(&piece);
+            fed += piece.len();
+            if let Err(err) = splitter.next_line() {
+                break err;
+            }
+            assert!(
+                fed <= MAX_LINE_BYTES + 1,
+                "still buffering after {fed} bytes"
+            );
+        };
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(splitter.buf.len() <= MAX_LINE_BYTES + 1 + piece.len());
     }
 }

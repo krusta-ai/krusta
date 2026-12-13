@@ -368,3 +368,65 @@ async fn a_cut_or_broken_snapshot_ends_with_an_error() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
 }
+
+/// One item line of the snapshot `header_line` describes, ending with `end`.
+fn item_line(id: &str, end: &[u8]) -> Vec<u8> {
+    use krusta_core::dataset::DatasetItem;
+    use krusta_core::time::Timestamp;
+    let item = DatasetItem::from_new(
+        NewItem::new(json!(id)),
+        DatasetItemId::try_from(id).unwrap(),
+        DatasetId::generate(),
+        DatasetVersion::FIRST,
+        Timestamp(0),
+    )
+    .unwrap();
+    let mut line = serde_json::to_vec(&item).unwrap();
+    line.extend_from_slice(end);
+    line
+}
+
+/// The items of an export of `body`, or its error code.
+async fn export(body: Vec<u8>) -> Result<Vec<String>, ErrorCode> {
+    let client = snapshot_server(body).await;
+    let snapshot = client
+        .export_dataset_snapshot(&DatasetId::generate(), None)
+        .await
+        .map_err(|err| err.code())?;
+    let items = collect_items(snapshot).await.map_err(|err| err.code())?;
+    Ok(items.iter().map(|item| item.id.to_string()).collect())
+}
+
+#[tokio::test]
+async fn a_snapshot_is_read_by_the_rules_of_the_format() {
+    // CRLF line breaks, trailing blank lines and a last line without a break all read.
+    let mut body = header_line(2);
+    body.extend(item_line("dsi_1", b"\r\n"));
+    body.extend(item_line("dsi_2", b"\n\n\r\n"));
+    assert_eq!(export(body).await.unwrap(), ["dsi_1", "dsi_2"]);
+    let mut body = header_line(1);
+    body.extend(item_line("dsi_1", b""));
+    assert_eq!(export(body).await.unwrap(), ["dsi_1"]);
+
+    // A blank line between items, or more items than announced, is the server's fault.
+    let mut body = header_line(2);
+    body.extend(item_line("dsi_1", b"\n\n"));
+    body.extend(item_line("dsi_2", b"\n"));
+    assert_eq!(export(body).await.unwrap_err(), ErrorCode::Backend);
+    let mut body = header_line(1);
+    body.extend(item_line("dsi_1", b"\n"));
+    body.extend(item_line("dsi_2", b"\n"));
+    assert_eq!(export(body).await.unwrap_err(), ErrorCode::Backend);
+
+    // A format this client does not read is refused at the header.
+    let mut header: serde_json::Value = serde_json::from_slice(&header_line(0)).unwrap();
+    header["format_version"] = json!(2);
+    let mut body = serde_json::to_vec(&header).unwrap();
+    body.push(b'\n');
+    assert_eq!(export(body).await.unwrap_err(), ErrorCode::Backend);
+    let mut header: serde_json::Value = serde_json::from_slice(&header_line(0)).unwrap();
+    header["item_count"] = json!(krusta_core::dataset::MAX_ITEMS + 1);
+    let mut body = serde_json::to_vec(&header).unwrap();
+    body.push(b'\n');
+    assert_eq!(export(body).await.unwrap_err(), ErrorCode::Backend);
+}
