@@ -58,6 +58,7 @@ async fn read_checks<S: DatasetStore, F: Fn() -> S>(make: &F) {
     versions_out_of_range_are_invalid_input(make()).await;
     list_items_pages_in_byte_order(make()).await;
     list_items_filters(make()).await;
+    sparse_matches_page(make()).await;
     history_and_versions_page(make()).await;
     large_records_page_by_bytes(make()).await;
     large_history_pages_by_bytes(make()).await;
@@ -570,6 +571,33 @@ async fn concurrent_writes_get_consecutive_versions(store: impl DatasetStore) {
         .await
         .unwrap();
     assert_eq!(listed.items.len(), 8);
+    // Each item was written as the version its write got, at that version's time, and
+    // versions are written in time order.
+    let items = store
+        .list_items(&t, &dataset.id, None, &ItemFilter::default(), &first(100))
+        .await
+        .unwrap();
+    for item in &items.items {
+        let info = listed
+            .items
+            .iter()
+            .find(|info| info.version == item.version)
+            .expect("the item's version exists");
+        assert_eq!(
+            item.created_at, info.created_at,
+            "item of version {}",
+            item.version
+        );
+        assert!(read.updated_at >= info.created_at);
+    }
+    let mut by_version: Vec<_> = listed.items.iter().collect();
+    by_version.sort_unstable_by_key(|info| info.version);
+    assert!(
+        by_version
+            .windows(2)
+            .all(|pair| pair[0].created_at <= pair[1].created_at),
+        "later versions are not written earlier"
+    );
 }
 
 async fn import_keeps_ids(store: impl DatasetStore) {
@@ -961,6 +989,35 @@ async fn large_history_pages_by_bytes(store: impl DatasetStore) {
     }
     assert!(pages > 1, "the byte budget cuts the first history page");
     assert_eq!(versions, count + 1, "the import and every rewrite");
+}
+
+/// A search whose matches lie hundreds of items apart still pages through them all:
+/// stores that read in batches carry on past batches with no match.
+async fn sparse_matches_page(store: impl DatasetStore) {
+    let t = tenant("ds-sparse");
+    let dataset = create(&store, &t, "sparse").await;
+    let hits = [5, 180, 240];
+    let items: Vec<_> = (0..250)
+        .map(|n| {
+            let input = if hits.contains(&n) { "needle" } else { "hay" };
+            NewItem::new(json!(input)).with_id(item_id(&format!("dsi_{n:03}")))
+        })
+        .collect();
+    store.import_items(&t, &dataset.id, &items).await.unwrap();
+    let filter = ItemFilter::text("needle");
+    let got = store
+        .list_items(&t, &dataset.id, None, &filter, &first(2))
+        .await
+        .unwrap();
+    let ids: Vec<_> = got.items.iter().map(|item| item.id.to_string()).collect();
+    assert_eq!(ids, ["dsi_005", "dsi_180"]);
+    let rest = store
+        .list_items(&t, &dataset.id, None, &filter, &after(2, got.next_cursor))
+        .await
+        .unwrap();
+    let ids: Vec<_> = rest.items.iter().map(|item| item.id.to_string()).collect();
+    assert_eq!(ids, ["dsi_240"]);
+    assert_eq!(rest.next_cursor, None);
 }
 
 async fn list_items_filters(store: impl DatasetStore) {

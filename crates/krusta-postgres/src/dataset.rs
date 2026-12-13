@@ -18,12 +18,13 @@ use async_trait::async_trait;
 use deadpool_postgres::Transaction;
 use krusta_core::connector::DatasetStore;
 use krusta_core::dataset::{
-    Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
-    NewDataset, NewItem, PurgedSources, VersionInfo, at_item, check_import, check_import_len,
-    check_totals, item_cursor, name_cursor, version_cursor,
+    BuiltRevision, Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemChange, ItemFilter,
+    ItemRevision, ItemSearch, ItemWrite, NewDataset, NewItem, PurgedSources, VersionInfo,
+    build_import, build_write, check_import, check_import_len, check_totals, item_cursor,
+    name_cursor, version_cursor,
 };
 use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
-use krusta_core::page::{MAX_PAGE_BYTES, Page, PageRequest};
+use krusta_core::page::{Page, PageRequest};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
 use tokio_postgres::error::SqlState;
@@ -207,63 +208,13 @@ async fn latest_sizes(
     Ok(sizes)
 }
 
-/// One item of a write, built and serialized on the blocking pool.
-struct Built {
-    id: DatasetItemId,
-    /// Whether it updates an item the caller named, rather than creating one.
-    update: bool,
-    deleted: bool,
-    size: u64,
-    /// The `ItemRevision` as JSON.
-    record: String,
-}
-
-/// Builds the revisions of `upsert` at `version`; the first failure keeps its code and
-/// names the item's index.
-fn build(
-    dataset: &DatasetId,
-    upsert: Vec<NewItem>,
-    keep_ids: bool,
-    version: DatasetVersion,
-    now: Timestamp,
-) -> Result<Vec<Built>> {
-    upsert
-        .into_iter()
-        .enumerate()
-        .map(|(index, new)| {
-            let at = |err| at_item(index, err);
-            let update = new.id.is_some() && !keep_ids;
-            let id = new.id.clone().unwrap_or_else(DatasetItemId::generate);
-            let (item, size) =
-                DatasetItem::from_new_sized(new, id.clone(), dataset.clone(), version, now)
-                    .map_err(at)?;
-            let size = u64::try_from(size).unwrap_or(u64::MAX);
-            let revision = if update {
-                ItemRevision::updated(item)
-            } else {
-                ItemRevision::created(item)
-            };
-            let record = serde_json::to_string(&revision).map_err(|err| {
-                Error::internal("cannot serialize an item revision").with_source(err)
-            })?;
-            Ok(Built {
-                id,
-                update,
-                deleted: false,
-                size,
-                record,
-            })
-        })
-        .collect()
-}
-
 /// Inserts the revisions in `built` as `version`, in chunks.
 async fn insert_revisions(
     tx: &Transaction<'_>,
     tenant: &TenantId,
     dataset: &DatasetId,
     version: DatasetVersion,
-    built: &[Built],
+    built: &[BuiltRevision],
 ) -> Result<()> {
     let version = int(version.get())?;
     let mut start = 0;
@@ -279,7 +230,10 @@ async fn insert_revisions(
         }
         let chunk = &built[start..end];
         let ids: Vec<&str> = chunk.iter().map(|b| b.id.as_str()).collect();
-        let deleted: Vec<bool> = chunk.iter().map(|b| b.deleted).collect();
+        let deleted: Vec<bool> = chunk
+            .iter()
+            .map(|b| b.change == ItemChange::Deleted)
+            .collect();
         let sizes = chunk
             .iter()
             .map(|b| int(b.size))
@@ -340,7 +294,7 @@ async fn insert_items(
 async fn apply(
     tx: &Transaction<'_>,
     mut stored: Stored,
-    mut built: Vec<Built>,
+    mut built: Vec<BuiltRevision>,
     delete: &[DatasetItemId],
     version: DatasetVersion,
     now: Timestamp,
@@ -349,7 +303,7 @@ async fn apply(
     let dataset = stored.dataset.id.clone();
     let named: Vec<&str> = built
         .iter()
-        .filter(|b| b.update)
+        .filter(|b| b.change == ItemChange::Updated)
         .map(|b| b.id.as_str())
         .chain(delete.iter().map(DatasetItemId::as_str))
         .collect();
@@ -358,14 +312,19 @@ async fn apply(
     let mut bytes = stored.bytes;
     let mut created = Vec::new();
     for entry in &built {
-        if entry.update {
-            let old = sizes
-                .get(entry.id.as_str())
-                .ok_or_else(|| Error::not_found("dataset item", &entry.id))?;
-            bytes = bytes.saturating_sub(*old);
-        } else {
-            items += 1;
-            created.push(entry.id.as_str());
+        match entry.change {
+            ItemChange::Updated => {
+                let old = sizes
+                    .get(entry.id.as_str())
+                    .ok_or_else(|| Error::not_found("dataset item", &entry.id))?;
+                bytes = bytes.saturating_sub(*old);
+            }
+            ItemChange::Created => {
+                items += 1;
+                created.push(entry.id.as_str());
+            }
+            // `ItemChange` may grow (it is `non_exhaustive`); builders make no others.
+            _ => return Err(Error::internal("a write builds only creations and updates")),
         }
         bytes = bytes.saturating_add(entry.size);
     }
@@ -379,16 +338,10 @@ async fn apply(
     check_totals(items, bytes)?;
 
     insert_items(tx, &tenant, &dataset, &created).await?;
-    let deleted = serde_json::to_string(&ItemRevision::deleted(version))
-        .map_err(|err| Error::internal("cannot serialize an item revision").with_source(err))?;
     let changed = u64::try_from(built.len() + delete.len()).unwrap_or(u64::MAX);
-    built.extend(delete.iter().map(|id| Built {
-        id: id.clone(),
-        update: false,
-        deleted: true,
-        size: 0,
-        record: deleted.clone(),
-    }));
+    for id in delete {
+        built.push(BuiltRevision::deleted(id.clone(), version)?);
+    }
     insert_revisions(tx, &tenant, &dataset, version, &built).await?;
     tx.execute(
         "INSERT INTO krusta_dataset_versions \
@@ -607,7 +560,7 @@ impl DatasetStore for PostgresStore {
             let now = Timestamp::now();
             let id = dataset.clone();
             let upsert = owned.upsert;
-            let built = blocking(move || build(&id, upsert, false, version, now)).await?;
+            let built = blocking(move || build_write(&id, upsert, version, now)).await?;
             apply(tx, stored, built, &owned.delete, version, now).await?;
             Ok(version)
         })
@@ -633,7 +586,7 @@ impl DatasetStore for PostgresStore {
             let owned = items.to_vec();
             let built = blocking(move || {
                 check_import(&owned)?;
-                build(&id, owned, true, version, now)
+                build_import(&id, owned, version, now)
             })
             .await?;
             apply(tx, stored, built, &[], version, now).await?;
@@ -687,24 +640,19 @@ impl DatasetStore for PostgresStore {
         filter: &ItemFilter,
         page: &PageRequest,
     ) -> Result<Page<DatasetItem>> {
-        let limit = page.effective_limit();
-        let items = in_transaction!(self, tx, {
+        let search = in_transaction!(self, tx, {
             let stored = require(tx, tenant, dataset, false).await?;
             let at = stored.dataset.resolve_version(version)?;
             filter.validate()?;
             let after = page.cursor.as_deref().map(item_cursor).transpose()?;
             let Some(at) = at else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             let at = int(at.get())?;
             let mut last = after.map(|id| id.as_str().to_owned()).unwrap_or_default();
-            let mut items = Vec::new();
-            // Bytes of the matches so far: the search stops once they pass the budget.
-            let mut bytes = 0usize;
-            // Prepared once for the whole search, and handed to each batch's decode.
-            let mut search = filter.matcher();
-            // Items in id order with the revision in force at `at`, read in batches;
-            // the filter runs in Rust until a page and one more item match.
+            let mut search = ItemSearch::new(filter, page);
+            // Items in id order with the revision in force at `at`, read in batches and
+            // fed to the search on the blocking pool until it has the page.
             loop {
                 let rows = tx
                     .query(
@@ -728,36 +676,23 @@ impl DatasetStore for PostgresStore {
                     last = get(row, 0)?;
                     records.push(get::<String>(row, 1)?);
                 }
-                let (have, wanted) = (items.len(), limit + 1 - items.len());
-                let (matched, used, total) = blocking(move || {
-                    let mut matched = Vec::new();
-                    for record in records {
-                        let item = decode_item(&record)?;
-                        if search.matches(&item) {
-                            bytes = bytes.saturating_add(record.len());
-                            matched.push((item, record.len()));
-                            // Past the budget after two matches, so an oversized first
-                            // item still gets a next cursor.
-                            let past = bytes > MAX_PAGE_BYTES && have + matched.len() >= 2;
-                            if matched.len() == wanted || past {
-                                break;
-                            }
-                        }
-                    }
-                    Ok((matched, search, bytes))
+                search = blocking(move || {
+                    search.feed(records, decode_item)?;
+                    Ok(search)
                 })
                 .await?;
-                (search, bytes) = (used, total);
-                items.extend(matched);
-                if items.len() > limit || (bytes > MAX_PAGE_BYTES && items.len() >= 2) {
-                    return Ok(items);
-                }
-                if !full {
-                    return Ok(items);
+                if search.is_done() || !full {
+                    return Ok(Some(search));
                 }
             }
         })?;
-        Ok(sized_paged(page, items, |item| item.id.to_string()))
+        Ok(search.map_or_else(
+            || Page {
+                items: Vec::new(),
+                next_cursor: None,
+            },
+            |search| search.page(|item| item.id.to_string()),
+        ))
     }
 
     async fn item_history(

@@ -4,16 +4,25 @@
 //!
 //! Every write runs in one `BEGIN IMMEDIATE` transaction, so writes to a dataset are
 //! serialized and each gets the next version; any error rolls the whole write back. Items
-//! are built, sized and checked on the blocking thread pool, like every call of this
-//! store. Item search runs in Rust with [`ItemFilter::matches`], over the items in id order,
-//! so it gives exactly the answer of every other backend.
+//! are validated, built and serialized on the blocking thread pool before the write takes
+//! the connection lock, for the version the write expects; when another write took it
+//! meanwhile, the write writes nothing and builds again. A write is never timed before
+//! the dataset's `updated_at`, even if the clock goes back.
+//!
+//! Item search runs in Rust with [`ItemFilter::matches`], over the items in id order, so it
+//! gives exactly the answer of every other backend: raw records are read in batches under
+//! the lock and decoded and filtered off it. Each batch is its own read, so a dataset
+//! deleted or an item hidden during a search can end it with a short last page.
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use krusta_core::connector::DatasetStore;
 use krusta_core::dataset::{
-    Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
-    NewDataset, NewItem, PurgedSources, VersionInfo, at_item, check_import, check_totals,
-    item_cursor, name_cursor, version_cursor,
+    BuiltRevision, Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemChange, ItemFilter,
+    ItemRevision, ItemSearch, ItemWrite, NewDataset, NewItem, PurgedSources, VersionInfo,
+    build_import, build_write, check_import, check_import_len, check_totals, item_cursor,
+    name_cursor, version_cursor,
 };
 use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
 use krusta_core::page::{MAX_PAGE_BYTES, Page, PageRequest};
@@ -44,13 +53,6 @@ fn version(value: i64) -> Result<DatasetVersion> {
     DatasetVersion::try_from(count(value, "dataset version")?).map_err(|err| {
         Error::new(ErrorCode::Backend, "corrupt dataset version in SQLite").with_source(err)
     })
-}
-
-/// The size of an item, as [`DatasetItem::from_new_sized`] measured it, as `SQLite`
-/// stores it.
-fn size_of(size: usize) -> Result<u64> {
-    u64::try_from(size)
-        .map_err(|err| Error::new(ErrorCode::Internal, "item size above u64::MAX").with_source(err))
 }
 
 /// A dataset row: the record and the bytes of its items at the latest version.
@@ -189,9 +191,8 @@ fn insert_revision(
     conn: &Connection,
     tenant: &TenantId,
     dataset: &DatasetId,
-    item: &DatasetItemId,
-    revision: &ItemRevision,
-    size: u64,
+    version: DatasetVersion,
+    built: &BuiltRevision,
 ) -> Result<()> {
     conn.execute(
         "INSERT INTO krusta_dataset_revisions \
@@ -200,82 +201,137 @@ fn insert_revision(
         params![
             tenant.as_str(),
             dataset.as_str(),
-            item.as_str(),
-            int(revision.version.get())?,
-            i64::from(revision.item.is_none()),
-            int(size)?,
-            to_json(revision)?
+            built.id.as_str(),
+            int(version.get())?,
+            i64::from(built.change == ItemChange::Deleted),
+            int(built.size)?,
+            built.record
         ],
     )
     .map_err(Error::backend)?;
     Ok(())
 }
 
-/// One write as `version`: creates (every item when `keep_ids`, else the items without an
-/// id), updates, deletes, then the version row and the dataset row. Runs inside the
-/// caller's transaction, so an error leaves nothing behind.
+/// Rows of item search read per hold of the connection lock.
+const SCAN_BATCH: i64 = 100;
+
+/// Up to [`SCAN_BATCH`] items of the dataset after `after` (in id order) that are visible
+/// at `at`: each id with its raw revision record, left undecoded so the lock is held only
+/// for the read. A batch also ends once its records pass
+/// [`MAX_PAGE_BYTES`](krusta_core::page::MAX_PAGE_BYTES). The flag says whether more rows
+/// may follow (the batch stopped at its count or its bytes).
+fn scan_batch(
+    conn: &Connection,
+    tenant: &TenantId,
+    dataset: &DatasetId,
+    after: &str,
+    at: DatasetVersion,
+) -> Result<(Vec<(String, String)>, bool)> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT i.item_id, r.record \
+             FROM krusta_dataset_items i JOIN krusta_dataset_revisions r \
+               ON r.tenant_id = i.tenant_id AND r.dataset_id = i.dataset_id \
+              AND r.item_id = i.item_id \
+             WHERE i.tenant_id = ?1 AND i.dataset_id = ?2 AND i.hidden = 0 \
+               AND i.item_id > ?3 AND r.deleted = 0 \
+               AND r.version = (SELECT MAX(m.version) \
+                   FROM krusta_dataset_revisions m \
+                   WHERE m.tenant_id = i.tenant_id \
+                     AND m.dataset_id = i.dataset_id \
+                     AND m.item_id = i.item_id AND m.version <= ?4) \
+             ORDER BY i.item_id LIMIT ?5",
+        )
+        .map_err(Error::backend)?;
+    let mut rows = stmt
+        .query(params![
+            tenant.as_str(),
+            dataset.as_str(),
+            after,
+            int(at.get())?,
+            SCAN_BATCH
+        ])
+        .map_err(Error::backend)?;
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    while bytes <= MAX_PAGE_BYTES
+        && let Some(row) = rows.next().map_err(Error::backend)?
+    {
+        let record = get::<String>(row, 1)?;
+        bytes = bytes.saturating_add(record.len());
+        batch.push((get::<String>(row, 0)?, record));
+    }
+    let more =
+        i64::try_from(batch.len()).is_ok_and(|len| len == SCAN_BATCH) || bytes > MAX_PAGE_BYTES;
+    Ok((batch, more))
+}
+
+/// Runs CPU work (validating and building items, decoding records) on the blocking pool
+/// without the connection lock, so other calls on the store go on meanwhile (AGENTS.md
+/// rule 13).
+async fn off_lock<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| Error::internal("work on the blocking pool failed").with_source(err))?
+}
+
+/// One write as `version`, built before the lock: creates, updates, deletes, then the
+/// version row and the dataset row. Runs inside the caller's transaction, so an error
+/// leaves nothing behind.
 fn apply(
     conn: &Connection,
     mut stored: Stored,
-    upsert: &[NewItem],
-    keep_ids: bool,
+    built: &[BuiltRevision],
     delete: &[DatasetItemId],
     version: DatasetVersion,
+    now: Timestamp,
 ) -> Result<()> {
-    let now = Timestamp::now();
     let tenant = stored.dataset.tenant_id.clone();
     let dataset = stored.dataset.id.clone();
     let mut items = stored.dataset.item_count;
     let mut bytes = stored.bytes;
-    for (index, new) in upsert.iter().enumerate() {
-        let update = new.id.is_some() && !keep_ids;
-        let id = new.id.clone().unwrap_or_else(DatasetItemId::generate);
-        if update {
-            let old = latest_size(conn, &stored, &id)?
-                .ok_or_else(|| Error::not_found("dataset item", &id))?;
-            bytes = bytes.saturating_sub(old);
-        } else {
-            if item_row(conn, &tenant, &dataset, &id)?.is_some() {
-                return Err(Error::conflict(format!(
-                    "item `{id}` already exists in the dataset"
-                )));
+    for entry in built {
+        match entry.change {
+            ItemChange::Updated => {
+                let old = latest_size(conn, &stored, &entry.id)?
+                    .ok_or_else(|| Error::not_found("dataset item", &entry.id))?;
+                bytes = bytes.saturating_sub(old);
             }
-            conn.execute(
-                "INSERT INTO krusta_dataset_items (tenant_id, dataset_id, item_id) \
-                 VALUES (?1, ?2, ?3)",
-                params![tenant.as_str(), dataset.as_str(), id.as_str()],
-            )
-            .map_err(Error::backend)?;
-            items += 1;
+            ItemChange::Created => {
+                if item_row(conn, &tenant, &dataset, &entry.id)?.is_some() {
+                    return Err(Error::conflict(format!(
+                        "item `{}` already exists in the dataset",
+                        entry.id
+                    )));
+                }
+                conn.execute(
+                    "INSERT INTO krusta_dataset_items (tenant_id, dataset_id, item_id) \
+                     VALUES (?1, ?2, ?3)",
+                    params![tenant.as_str(), dataset.as_str(), entry.id.as_str()],
+                )
+                .map_err(Error::backend)?;
+                items += 1;
+            }
+            // `ItemChange` may grow (it is `non_exhaustive`); builders make no others.
+            _ => {
+                return Err(Error::internal("a write builds only creations and updates"));
+            }
         }
-        let (item, size) =
-            DatasetItem::from_new_sized(new.clone(), id.clone(), dataset.clone(), version, now)
-                .map_err(|err| at_item(index, err))?;
-        let size = size_of(size).map_err(|err| at_item(index, err))?;
-        bytes = bytes.saturating_add(size);
-        let revision = if update {
-            ItemRevision::updated(item)
-        } else {
-            ItemRevision::created(item)
-        };
-        insert_revision(conn, &tenant, &dataset, &id, &revision, size)?;
+        bytes = bytes.saturating_add(entry.size);
+        insert_revision(conn, &tenant, &dataset, version, entry)?;
     }
     for id in delete {
         let old =
             latest_size(conn, &stored, id)?.ok_or_else(|| Error::not_found("dataset item", id))?;
         bytes = bytes.saturating_sub(old);
         items = items.saturating_sub(1);
-        insert_revision(
-            conn,
-            &tenant,
-            &dataset,
-            id,
-            &ItemRevision::deleted(version),
-            0,
-        )?;
+        let deleted = BuiltRevision::deleted(id.clone(), version)?;
+        insert_revision(conn, &tenant, &dataset, version, &deleted)?;
     }
     check_totals(items, bytes)?;
-    let changed = u64::try_from(upsert.len() + delete.len()).unwrap_or(u64::MAX);
+    let changed = u64::try_from(built.len() + delete.len()).unwrap_or(u64::MAX);
     conn.execute(
         "INSERT INTO krusta_dataset_versions \
          (tenant_id, dataset_id, version, created_at, changed) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -290,7 +346,8 @@ fn apply(
     .map_err(Error::backend)?;
     stored.dataset.latest_version = Some(version);
     stored.dataset.item_count = items;
-    stored.dataset.updated_at = now;
+    // `now` was taken before the lock: an update that committed since keeps its later time.
+    stored.dataset.updated_at = stored.dataset.updated_at.max(now);
     stored.bytes = bytes;
     save_dataset(conn, &stored)
 }
@@ -321,6 +378,56 @@ fn sized_paged<T>(
 ) -> Page<T> {
     let (items, next_cursor) = page.split_overfetch_sized(rows, cursor_of);
     Page { items, next_cursor }
+}
+
+/// The outcome of one attempt of a write.
+enum Attempt {
+    /// Written as this version.
+    Done(DatasetVersion),
+    /// Built for a version that a concurrent write took (nothing was written): the
+    /// latest version and `updated_at` now.
+    Stale(Option<DatasetVersion>, Timestamp),
+}
+
+/// The `conflict` of a write whose `expected_version` is not the dataset's `latest`.
+fn check_expected(
+    write: &ItemWrite,
+    latest: Option<DatasetVersion>,
+    dataset: &DatasetId,
+) -> Result<()> {
+    let Some(expected) = write.expected_version else {
+        return Ok(());
+    };
+    let current = latest.map_or(0, DatasetVersion::get);
+    if expected == current {
+        Ok(())
+    } else {
+        Err(Error::conflict(format!(
+            "dataset `{dataset}` is at version {current}, not {expected}"
+        )))
+    }
+}
+
+/// The `conflict` of an import into a dataset that already has a version.
+fn already_imported(dataset: &DatasetId) -> Error {
+    Error::conflict(format!("dataset `{dataset}` already has a version"))
+}
+
+impl SqliteStore {
+    /// The latest version of the dataset (`None` before its first write) and its
+    /// `updated_at`; `not_found` when the dataset is missing.
+    async fn latest_version(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+    ) -> Result<(Option<DatasetVersion>, Timestamp)> {
+        let (tenant, dataset) = (tenant.clone(), dataset.clone());
+        self.call(move |conn| {
+            let stored = require(conn, &tenant, &dataset)?;
+            Ok((stored.dataset.latest_version, stored.dataset.updated_at))
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -463,24 +570,47 @@ impl DatasetStore for SqliteStore {
         dataset: &DatasetId,
         write: &ItemWrite,
     ) -> Result<DatasetVersion> {
-        let (tenant, dataset, write) = (tenant.clone(), dataset.clone(), write.clone());
-        self.write(move |tx| {
-            let stored = require(tx, &tenant, &dataset)?;
-            write.validate()?;
-            let latest = stored.dataset.latest_version;
-            if let Some(expected) = write.expected_version {
-                let current = latest.map_or(0, DatasetVersion::get);
-                if expected != current {
-                    return Err(Error::conflict(format!(
-                        "dataset `{dataset}` is at version {current}, not {expected}"
-                    )));
-                }
+        // The version the write expects to get, read without holding the lock while the
+        // items are built for it.
+        let (mut latest, mut updated_at) = self.latest_version(tenant, dataset).await?;
+        let write = Arc::new(write.clone());
+        {
+            let write = Arc::clone(&write);
+            off_lock(move || write.validate()).await?;
+        }
+        // Each stale attempt means another write committed, so the loop always ends. The
+        // time never goes back past `updated_at`, even if the clock does, so versions are
+        // timed in order.
+        loop {
+            check_expected(&write, latest, dataset)?;
+            let guess = latest.map_or(Ok(DatasetVersion::FIRST), DatasetVersion::next)?;
+            let now = Timestamp::now().max(updated_at);
+            let built = {
+                let (id, write) = (dataset.clone(), Arc::clone(&write));
+                off_lock(move || build_write(&id, write.upsert.iter().cloned(), guess, now)).await?
+            };
+            let (tenant, dataset, write) = (tenant.clone(), dataset.clone(), Arc::clone(&write));
+            let outcome = self
+                .write(move |tx| {
+                    let stored = require(tx, &tenant, &dataset)?;
+                    let current = stored.dataset.latest_version;
+                    check_expected(&write, current, &dataset)?;
+                    let version =
+                        current.map_or(Ok(DatasetVersion::FIRST), DatasetVersion::next)?;
+                    // Built for the version this write would get; a write that committed
+                    // meanwhile makes it stale, and nothing is written then.
+                    if version != guess {
+                        return Ok(Attempt::Stale(current, stored.dataset.updated_at));
+                    }
+                    apply(tx, stored, &built, &write.delete, version, now)?;
+                    Ok(Attempt::Done(version))
+                })
+                .await?;
+            match outcome {
+                Attempt::Done(version) => return Ok(version),
+                Attempt::Stale(current, at) => (latest, updated_at) = (current, at),
             }
-            let version = latest.map_or(Ok(DatasetVersion::FIRST), DatasetVersion::next)?;
-            apply(tx, stored, &write.upsert, false, &write.delete, version)?;
-            Ok(version)
-        })
-        .await
+        }
     }
 
     async fn import_items(
@@ -489,17 +619,32 @@ impl DatasetStore for SqliteStore {
         dataset: &DatasetId,
         items: &[NewItem],
     ) -> Result<DatasetVersion> {
-        let (tenant, dataset, items) = (tenant.clone(), dataset.clone(), items.to_vec());
+        let version = DatasetVersion::FIRST;
+        let (latest, updated_at) = self.latest_version(tenant, dataset).await?;
+        if latest.is_some() {
+            return Err(already_imported(dataset));
+        }
+        check_import_len(items.len())?;
+        let items: Arc<[NewItem]> = Arc::from(items);
+        {
+            let items = Arc::clone(&items);
+            off_lock(move || check_import(&items)).await?;
+        }
+        // Never timed before the dataset's last change, even if the clock went back.
+        let now = Timestamp::now().max(updated_at);
+        let built = {
+            let (id, items) = (dataset.clone(), Arc::clone(&items));
+            off_lock(move || build_import(&id, items.iter().cloned(), version, now)).await?
+        };
+        let (tenant, dataset) = (tenant.clone(), dataset.clone());
         self.write(move |tx| {
             let stored = require(tx, &tenant, &dataset)?;
+            // Checked again under the lock: another import may have won meanwhile.
             if stored.dataset.latest_version.is_some() {
-                return Err(Error::conflict(format!(
-                    "dataset `{dataset}` already has a version"
-                )));
+                return Err(already_imported(&dataset));
             }
-            check_import(&items)?;
-            apply(tx, stored, &items, true, &[], DatasetVersion::FIRST)?;
-            Ok(DatasetVersion::FIRST)
+            apply(tx, stored, &built, &[], version, now)?;
+            Ok(version)
         })
         .await
     }
@@ -533,65 +678,45 @@ impl DatasetStore for SqliteStore {
         filter: &ItemFilter,
         page: &PageRequest,
     ) -> Result<Page<DatasetItem>> {
-        let (tenant, dataset, filter) = (tenant.clone(), dataset.clone(), filter.clone());
-        let cursor = page.cursor.clone();
-        let limit = page.effective_limit();
-        let items = self
-            .call(move |conn| {
-                let stored = require(conn, &tenant, &dataset)?;
-                let at = stored.dataset.resolve_version(version)?;
-                filter.validate()?;
-                let after = cursor.as_deref().map(item_cursor).transpose()?;
-                let Some(at) = at else {
-                    return Ok(Vec::new());
-                };
-                // Items in id order with their revision in force at `at`; the filter runs
-                // in Rust, so rows are read until a page and one more item match.
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT r.record \
-                         FROM krusta_dataset_items i JOIN krusta_dataset_revisions r \
-                           ON r.tenant_id = i.tenant_id AND r.dataset_id = i.dataset_id \
-                          AND r.item_id = i.item_id \
-                         WHERE i.tenant_id = ?1 AND i.dataset_id = ?2 AND i.hidden = 0 \
-                           AND i.item_id > ?3 AND r.deleted = 0 \
-                           AND r.version = (SELECT MAX(m.version) \
-                               FROM krusta_dataset_revisions m \
-                               WHERE m.tenant_id = i.tenant_id \
-                                 AND m.dataset_id = i.dataset_id \
-                                 AND m.item_id = i.item_id AND m.version <= ?4) \
-                         ORDER BY i.item_id",
-                    )
-                    .map_err(Error::backend)?;
-                let after = after.as_ref().map_or("", DatasetItemId::as_str);
-                let mut rows = stmt
-                    .query(params![
-                        tenant.as_str(),
-                        dataset.as_str(),
-                        after,
-                        int(at.get())?
-                    ])
-                    .map_err(Error::backend)?;
-                let mut items = Vec::new();
-                let mut bytes = 0usize;
-                let mut matcher = filter.matcher();
-                // Stops at a page and one more, or once the matches pass the byte budget
-                // (after two, so an oversized first item still gets a next cursor).
-                while items.len() <= limit
-                    && (bytes <= MAX_PAGE_BYTES || items.len() < 2)
-                    && let Some(row) = rows.next().map_err(Error::backend)?
-                {
-                    let record = get::<String>(row, 0)?;
-                    let item = revision_item(&record)?;
-                    if matcher.matches(&item) {
-                        bytes = bytes.saturating_add(record.len());
-                        items.push((item, record.len()));
-                    }
-                }
-                Ok(items)
+        let at = {
+            let (tenant, dataset) = (tenant.clone(), dataset.clone());
+            self.call(move |conn| {
+                require(conn, &tenant, &dataset)?
+                    .dataset
+                    .resolve_version(version)
+            })
+            .await?
+        };
+        filter.validate()?;
+        let after = page.cursor.as_deref().map(item_cursor).transpose()?;
+        let Some(at) = at else {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        };
+        let mut last = after.map(|id| id.as_str().to_owned()).unwrap_or_default();
+        let mut search = ItemSearch::new(filter, page);
+        // Raw records are read in batches under the lock, and each batch is fed to the
+        // search off it, until the search has the page.
+        loop {
+            let (batch, more) = {
+                let (tenant, dataset, after) = (tenant.clone(), dataset.clone(), last.clone());
+                self.call(move |conn| scan_batch(conn, &tenant, &dataset, &after, at))
+                    .await?
+            };
+            if let Some((id, _)) = batch.last() {
+                last.clone_from(id);
+            }
+            search = off_lock(move || {
+                search.feed(batch.into_iter().map(|(_, record)| record), revision_item)?;
+                Ok(search)
             })
             .await?;
-        Ok(sized_paged(page, items, |item| item.id.to_string()))
+            if search.is_done() || !more {
+                return Ok(search.page(|item| item.id.to_string()));
+            }
+        }
     }
 
     async fn item_history(

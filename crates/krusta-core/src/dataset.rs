@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 use crate::id::{DatasetId, DatasetItemId, DatasetName, ScorerName, TenantId, ToolName};
+use crate::page::{MAX_PAGE_BYTES, Page, PageRequest};
 use crate::time::Timestamp;
 use crate::trace::{SpanId, TraceId};
 
@@ -350,6 +351,144 @@ pub fn check_import_len(len: usize) -> Result<()> {
 /// ```
 pub fn at_item(index: usize, err: Error) -> Error {
     Error::new(err.code(), format!("item {index}: {}", err.message())).with_source(err)
+}
+
+/// One revision of a write, built and serialized before a store takes its lock or
+/// transaction, so that CPU work can run off the store's lock (on a blocking pool).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BuiltRevision {
+    /// The item it writes.
+    pub id: DatasetItemId,
+    /// What it does: [`ItemChange::Created`], [`ItemChange::Updated`] (an item the
+    /// caller named) or [`ItemChange::Deleted`].
+    pub change: ItemChange,
+    /// The item's size, which counts towards [`MAX_DATASET_ITEM_BYTES`]; 0 for a deletion.
+    pub size: u64,
+    /// The [`ItemRevision`] as JSON.
+    pub record: String,
+}
+
+impl BuiltRevision {
+    /// The deletion of `id` at `version`.
+    ///
+    /// # Errors
+    ///
+    /// `internal` if the revision cannot be serialized.
+    pub fn deleted(id: DatasetItemId, version: DatasetVersion) -> Result<Self> {
+        Ok(Self {
+            id,
+            change: ItemChange::Deleted,
+            size: 0,
+            record: revision_json(&ItemRevision::deleted(version))?,
+        })
+    }
+}
+
+/// Builds the revisions of the `upsert` items of an [`ItemWrite`] at `version`, written
+/// at `now`: an item with an id updates it, an item without one is created with a
+/// generated id. The first failure keeps its code and names the item's index
+/// ([`at_item`]).
+///
+/// ```
+/// use krusta_core::dataset::{DatasetVersion, ItemChange, NewItem, build_write};
+/// use krusta_core::id::DatasetId;
+/// use krusta_core::time::Timestamp;
+/// use serde_json::json;
+///
+/// let dataset = DatasetId::generate();
+/// let items = [NewItem::new(json!("a"))];
+/// let built = build_write(&dataset, items, DatasetVersion::FIRST, Timestamp::now())?;
+/// assert_eq!(built[0].change, ItemChange::Created);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// `invalid_input` for an item that is not valid, `internal` if a revision cannot be
+/// serialized.
+pub fn build_write(
+    dataset: &DatasetId,
+    upsert: impl IntoIterator<Item = NewItem>,
+    version: DatasetVersion,
+    now: Timestamp,
+) -> Result<Vec<BuiltRevision>> {
+    build(dataset, upsert, Ids::Write, version, now)
+}
+
+/// Builds the revisions of an import at `version`, written at `now`: every item is
+/// created, with its own id when it has one. Errors as [`build_write`].
+///
+/// ```
+/// use krusta_core::dataset::{DatasetVersion, ItemChange, NewItem, build_import};
+/// use krusta_core::id::{DatasetId, DatasetItemId};
+/// use krusta_core::time::Timestamp;
+/// use serde_json::json;
+///
+/// let id = DatasetItemId::generate();
+/// let items = [NewItem::new(json!("a")).with_id(id.clone())];
+/// let built = build_import(&DatasetId::generate(), items, DatasetVersion::FIRST, Timestamp::now())?;
+/// assert_eq!((&built[0].id, built[0].change), (&id, ItemChange::Created));
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`build_write`].
+pub fn build_import(
+    dataset: &DatasetId,
+    items: impl IntoIterator<Item = NewItem>,
+    version: DatasetVersion,
+    now: Timestamp,
+) -> Result<Vec<BuiltRevision>> {
+    build(dataset, items, Ids::Import, version, now)
+}
+
+/// What an item's own id means when revisions are built.
+#[derive(Clone, Copy)]
+enum Ids {
+    /// It names an item to update.
+    Write,
+    /// It is the id of a new item.
+    Import,
+}
+
+fn build(
+    dataset: &DatasetId,
+    upsert: impl IntoIterator<Item = NewItem>,
+    ids: Ids,
+    version: DatasetVersion,
+    now: Timestamp,
+) -> Result<Vec<BuiltRevision>> {
+    upsert
+        .into_iter()
+        .enumerate()
+        .map(|(index, new)| {
+            let at = |err| at_item(index, err);
+            let update = new.id.is_some() && matches!(ids, Ids::Write);
+            let id = new.id.clone().unwrap_or_else(DatasetItemId::generate);
+            let (item, size) =
+                DatasetItem::from_new_sized(new, id.clone(), dataset.clone(), version, now)
+                    .map_err(at)?;
+            let (change, revision) = if update {
+                (ItemChange::Updated, ItemRevision::updated(item))
+            } else {
+                (ItemChange::Created, ItemRevision::created(item))
+            };
+            Ok(BuiltRevision {
+                id,
+                change,
+                size: u64::try_from(size).unwrap_or(u64::MAX),
+                record: revision_json(&revision)?,
+            })
+        })
+        .collect()
+}
+
+/// `revision` as JSON; a failure is our bug (`internal`).
+fn revision_json(revision: &ItemRevision) -> Result<String> {
+    serde_json::to_string(revision)
+        .map_err(|err| Error::internal("cannot serialize an item revision").with_source(err))
 }
 
 /// What `create_dataset` takes: the fields a caller chooses.
@@ -1232,6 +1371,104 @@ impl ItemFilter {
     }
 }
 
+/// One `list_items` search that a store feeds with stored records in item id order, in
+/// batches it reads under its lock and hands to [`feed`](Self::feed) off it. It keeps the
+/// matching items until the page and one more match, or until they pass
+/// [`MAX_PAGE_BYTES`] (after two, so an oversized first item still gets a next cursor);
+/// [`page`](Self::page) then cuts the page as
+/// [`PageRequest::split_overfetch_sized`] does.
+///
+/// ```
+/// use krusta_core::dataset::{DatasetItem, DatasetVersion, ItemFilter, ItemSearch, NewItem};
+/// use krusta_core::id::{DatasetId, DatasetItemId};
+/// use krusta_core::page::PageRequest;
+/// use krusta_core::time::Timestamp;
+/// use serde_json::json;
+///
+/// let records: Vec<String> = ["dsi_1", "dsi_2"]
+///     .into_iter()
+///     .map(|id| {
+///         let id = DatasetItemId::try_from(id)?;
+///         let (item, _) = DatasetItem::from_new_sized(
+///             NewItem::new(json!("a")), id, DatasetId::generate(),
+///             DatasetVersion::FIRST, Timestamp::now(),
+///         )?;
+///         Ok(serde_json::to_string(&item)?)
+///     })
+///     .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+/// let page = PageRequest::first(1);
+/// let mut search = ItemSearch::new(&ItemFilter::default(), &page);
+/// let decode = |text: &str| Ok(serde_json::from_str::<DatasetItem>(text).expect("valid"));
+/// search.feed(records, decode)?;
+/// assert!(search.is_done());
+/// let page = search.page(|item| item.id.to_string());
+/// assert_eq!((page.items.len(), page.next_cursor.as_deref()), (1, Some("dsi_1")));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct ItemSearch {
+    matcher: ItemMatcher,
+    /// The page it fills.
+    request: PageRequest,
+    /// The page's limit plus one.
+    wanted: usize,
+    /// The matches so far, with the length of their stored records.
+    items: Vec<(DatasetItem, usize)>,
+    /// The bytes of those records.
+    bytes: usize,
+}
+
+impl ItemSearch {
+    /// A search for `filter` (already validated) that fills `page`.
+    pub fn new(filter: &ItemFilter, page: &PageRequest) -> Self {
+        Self {
+            matcher: filter.matcher(),
+            request: page.clone(),
+            wanted: page.effective_limit().saturating_add(1),
+            items: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Whether the search has what the page needs; a store stops reading then.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.items.len() >= self.wanted || (self.bytes > MAX_PAGE_BYTES && self.items.len() >= 2)
+    }
+
+    /// Decodes each stored record with `decode` and keeps the matching items, stopping as
+    /// soon as the search [`is_done`](Self::is_done). CPU work: run it off the store's
+    /// lock and the async runtime.
+    ///
+    /// # Errors
+    ///
+    /// The first error of `decode` (a record that does not decode is the backend's fault).
+    pub fn feed(
+        &mut self,
+        records: impl IntoIterator<Item = String>,
+        mut decode: impl FnMut(&str) -> Result<DatasetItem>,
+    ) -> Result<()> {
+        for record in records {
+            if self.is_done() {
+                break;
+            }
+            let item = decode(&record)?;
+            if self.matcher.matches(&item) {
+                self.bytes = self.bytes.saturating_add(record.len());
+                self.items.push((item, record.len()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The page of the matches, and the cursor (by `cursor_of` the last item kept) when
+    /// more follow.
+    pub fn page(self, cursor_of: impl FnOnce(&DatasetItem) -> String) -> Page<DatasetItem> {
+        let (items, next_cursor) = self.request.split_overfetch_sized(self.items, cursor_of);
+        Page { items, next_cursor }
+    }
+}
+
 /// An [`ItemFilter`] prepared for a search over many items ([`ItemFilter::matcher`]): the
 /// search text is already lowercased, and the matcher keeps a scratch buffer, so matching
 /// an item allocates nothing once the buffer has grown to the longest value.
@@ -1780,6 +2017,8 @@ const _: () = {
     assert_send_sync::<NewItem>();
     assert_send_sync::<ItemWrite>();
     assert_send_sync::<ItemMatcher>();
+    assert_send_sync::<BuiltRevision>();
+    assert_send_sync::<ItemSearch>();
     assert_send_sync::<SnapshotItems<&[u8]>>();
 };
 
