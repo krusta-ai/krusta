@@ -1,7 +1,7 @@
 //! Compile-time checks: the client handles are `Send + Sync` and the futures of their main
 //! `async fn`s are `Send` (AGENTS.md rules 12 and 35). This file only has to compile.
 
-use krusta_client::{Client, ExperimentStream, RunStream};
+use krusta_client::{Client, ExperimentStream, RunStream, SnapshotStream};
 use krusta_core::api::CreateRunRequest;
 use krusta_core::experiment::CreateExperimentRequest;
 use krusta_core::feedback::{AddEntriesRequest, CreateQueueRequest, ReviewRequest, ScoreUpdate};
@@ -14,6 +14,7 @@ const _: () = {
     assert_send_sync::<Client>();
     assert_send_sync::<RunStream>();
     assert_send_sync::<ExperimentStream>();
+    assert_send_sync::<SnapshotStream>();
 };
 
 fn assert_send<T: Send>(_: &T) {}
@@ -59,4 +60,10 @@ fn queue_futures_are_send(
 fn score_futures_are_send(client: &Client, score: &ScoreId, update: &ScoreUpdate) {
     assert_send(&client.update_score(score, update));
     assert_send(&client.list_scorers());
+}
+
+#[expect(dead_code, reason = "compile-time check only")]
+fn snapshot_futures_are_send(client: &Client, dataset: &krusta_core::id::DatasetId) {
+    assert_send(&client.export_dataset_snapshot(dataset, None));
+    assert_send(&client.import_dataset_snapshot(dataset, Vec::new()));
 }

@@ -45,6 +45,7 @@ mod datasets;
 mod experiments;
 mod queues;
 mod scores;
+mod snapshot;
 mod sse;
 mod stream;
 mod traces;
@@ -67,6 +68,7 @@ use serde::de::DeserializeOwned;
 
 pub use experiments::ExperimentStream;
 pub use reqwest;
+pub use snapshot::SnapshotStream;
 pub use stream::RunStream;
 pub use traces::lists_root;
 
@@ -176,7 +178,9 @@ impl ReconnectPolicy {
 /// | response | [`DEFAULT_MAX_RESPONSE_BYTES`] | a response body read whole, error bodies included |
 /// | event | [`DEFAULT_MAX_EVENT_BYTES`] | one event of an event stream |
 ///
-/// A body past its limit fails with `backend`.
+/// A body past its limit fails with `backend`. A dataset snapshot export
+/// ([`Client::export_dataset_snapshot`]) is read a line at a time, each line at most
+/// [`MAX_ITEM_BYTES`](krusta_core::dataset::MAX_ITEM_BYTES), with the stream idle limit.
 #[derive(Clone)]
 pub struct Client {
     base: Url,
