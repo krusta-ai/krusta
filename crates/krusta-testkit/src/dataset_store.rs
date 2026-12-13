@@ -58,6 +58,7 @@ async fn read_checks<S: DatasetStore, F: Fn() -> S>(make: &F) {
     versions_out_of_range_are_invalid_input(make()).await;
     list_items_pages_in_byte_order(make()).await;
     list_items_filters(make()).await;
+    sparse_matches_page(make()).await;
     history_and_versions_page(make()).await;
     large_records_page_by_bytes(make()).await;
     large_history_pages_by_bytes(make()).await;
@@ -961,6 +962,35 @@ async fn large_history_pages_by_bytes(store: impl DatasetStore) {
     }
     assert!(pages > 1, "the byte budget cuts the first history page");
     assert_eq!(versions, count + 1, "the import and every rewrite");
+}
+
+/// A search whose matches lie hundreds of items apart still pages through them all:
+/// stores that read in batches carry on past batches with no match.
+async fn sparse_matches_page(store: impl DatasetStore) {
+    let t = tenant("ds-sparse");
+    let dataset = create(&store, &t, "sparse").await;
+    let hits = [5, 180, 240];
+    let items: Vec<_> = (0..250)
+        .map(|n| {
+            let input = if hits.contains(&n) { "needle" } else { "hay" };
+            NewItem::new(json!(input)).with_id(item_id(&format!("dsi_{n:03}")))
+        })
+        .collect();
+    store.import_items(&t, &dataset.id, &items).await.unwrap();
+    let filter = ItemFilter::text("needle");
+    let got = store
+        .list_items(&t, &dataset.id, None, &filter, &first(2))
+        .await
+        .unwrap();
+    let ids: Vec<_> = got.items.iter().map(|item| item.id.to_string()).collect();
+    assert_eq!(ids, ["dsi_005", "dsi_180"]);
+    let rest = store
+        .list_items(&t, &dataset.id, None, &filter, &after(2, got.next_cursor))
+        .await
+        .unwrap();
+    let ids: Vec<_> = rest.items.iter().map(|item| item.id.to_string()).collect();
+    assert_eq!(ids, ["dsi_240"]);
+    assert_eq!(rest.next_cursor, None);
 }
 
 async fn list_items_filters(store: impl DatasetStore) {

@@ -14,9 +14,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use krusta_core::connector::DatasetStore;
 use krusta_core::dataset::{
-    BuiltRevision, Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision,
-    ItemWrite, NewDataset, NewItem, PurgedSources, VersionInfo, build_revisions, check_import,
-    check_import_len, check_totals, item_cursor, name_cursor, version_cursor,
+    BuiltRevision, Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemChange, ItemFilter,
+    ItemRevision, ItemSearch, ItemWrite, NewDataset, NewItem, PurgedSources, VersionInfo,
+    build_import, build_write, check_import, check_import_len, check_totals, item_cursor,
+    name_cursor, version_cursor,
 };
 use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
 use krusta_core::page::{MAX_PAGE_BYTES, Page, PageRequest};
@@ -197,7 +198,7 @@ fn insert_revision(
             dataset.as_str(),
             built.id.as_str(),
             int(version.get())?,
-            i64::from(built.deleted),
+            i64::from(built.change == ItemChange::Deleted),
             int(built.size)?,
             built.record
         ],
@@ -207,7 +208,7 @@ fn insert_revision(
 }
 
 /// Rows of item search read per hold of the connection lock.
-const SCAN_BATCH: usize = 100;
+const SCAN_BATCH: i64 = 100;
 
 /// Up to [`SCAN_BATCH`] items of the dataset after `after` (in id order) that are visible
 /// at `at`: each id with its raw revision record, left undecoded so the lock is held only
@@ -243,7 +244,7 @@ fn scan_batch(
             dataset.as_str(),
             after,
             int(at.get())?,
-            int(u64::try_from(SCAN_BATCH).unwrap_or(u64::MAX))?
+            SCAN_BATCH
         ])
         .map_err(Error::backend)?;
     let mut batch = Vec::new();
@@ -255,7 +256,8 @@ fn scan_batch(
         bytes = bytes.saturating_add(record.len());
         batch.push((get::<String>(row, 0)?, record));
     }
-    let more = batch.len() == SCAN_BATCH || bytes > MAX_PAGE_BYTES;
+    let more =
+        i64::try_from(batch.len()).is_ok_and(|len| len == SCAN_BATCH) || bytes > MAX_PAGE_BYTES;
     Ok((batch, more))
 }
 
@@ -286,7 +288,7 @@ fn apply(
     let mut items = stored.dataset.item_count;
     let mut bytes = stored.bytes;
     for entry in built {
-        if entry.update {
+        if entry.change == ItemChange::Updated {
             let old = latest_size(conn, &stored, &entry.id)?
                 .ok_or_else(|| Error::not_found("dataset item", &entry.id))?;
             bytes = bytes.saturating_sub(old);
@@ -365,13 +367,26 @@ fn sized_paged<T>(
     Page { items, next_cursor }
 }
 
+/// How many times a write builds its items off the lock before, still racing other
+/// writes, it builds them under the lock.
+const WRITE_ATTEMPTS: usize = 3;
+
+/// The outcome of one attempt of a write.
+enum Attempt {
+    /// Written as this version.
+    Done(DatasetVersion),
+    /// Built for a version or a time that a concurrent write took; the latest version now.
+    Stale(Option<DatasetVersion>),
+}
+
 /// The `conflict` of an import into a dataset that already has a version.
 fn already_imported(dataset: &DatasetId) -> Error {
     Error::conflict(format!("dataset `{dataset}` already has a version"))
 }
 
 impl SqliteStore {
-    /// The latest version of the dataset; `not_found` when it is missing.
+    /// The latest version of the dataset, `None` before its first write; `not_found` when
+    /// the dataset is missing.
     async fn latest_version(
         &self,
         tenant: &TenantId,
@@ -523,47 +538,58 @@ impl DatasetStore for SqliteStore {
         dataset: &DatasetId,
         write: &ItemWrite,
     ) -> Result<DatasetVersion> {
-        // The version the write expects to get, read without holding the lock while the
-        // items are built.
-        let latest = self.latest_version(tenant, dataset).await?;
-        let guess = latest.map_or(Ok(DatasetVersion::FIRST), DatasetVersion::next)?;
         let write = Arc::new(write.clone());
-        let now = Timestamp::now();
-        let built = {
-            let (id, write) = (dataset.clone(), Arc::clone(&write));
-            off_lock(move || {
-                write.validate()?;
-                build_revisions(&id, write.upsert.iter().cloned(), false, guess, now)
-            })
-            .await?
-        };
-        let (tenant, dataset) = (tenant.clone(), dataset.clone());
-        self.write(move |tx| {
-            let stored = require(tx, &tenant, &dataset)?;
-            let latest = stored.dataset.latest_version;
-            if let Some(expected) = write.expected_version {
-                let current = latest.map_or(0, DatasetVersion::get);
-                if expected != current {
-                    return Err(Error::conflict(format!(
-                        "dataset `{dataset}` is at version {current}, not {expected}"
-                    )));
-                }
-            }
-            let version = latest.map_or(Ok(DatasetVersion::FIRST), DatasetVersion::next)?;
-            // A concurrent write took the version meanwhile: rebuild for the new one. Rare,
-            // and only then does building run under the lock.
-            let rebuilt;
-            let built = if version == guess {
-                &built
-            } else {
-                rebuilt =
-                    build_revisions(&dataset, write.upsert.iter().cloned(), false, version, now)?;
-                &rebuilt
+        // The version the write expects to get, read without holding the lock while the
+        // items are built for it.
+        let mut latest = self.latest_version(tenant, dataset).await?;
+        for attempt in 1..=WRITE_ATTEMPTS {
+            let guess = latest.map_or(Ok(DatasetVersion::FIRST), DatasetVersion::next)?;
+            let now = Timestamp::now();
+            let built = {
+                let (id, write) = (dataset.clone(), Arc::clone(&write));
+                off_lock(move || {
+                    write.validate()?;
+                    build_write(&id, write.upsert.iter().cloned(), guess, now)
+                })
+                .await?
             };
-            apply(tx, stored, built, &write.delete, version, now)?;
-            Ok(version)
-        })
-        .await
+            let (tenant, dataset, write) = (tenant.clone(), dataset.clone(), Arc::clone(&write));
+            let outcome = self
+                .write(move |tx| {
+                    let stored = require(tx, &tenant, &dataset)?;
+                    let current = stored.dataset.latest_version;
+                    if let Some(expected) = write.expected_version {
+                        let at = current.map_or(0, DatasetVersion::get);
+                        if expected != at {
+                            return Err(Error::conflict(format!(
+                                "dataset `{dataset}` is at version {at}, not {expected}"
+                            )));
+                        }
+                    }
+                    let version =
+                        current.map_or(Ok(DatasetVersion::FIRST), DatasetVersion::next)?;
+                    // Built for the version and the time this write would have; a write
+                    // or an update that committed meanwhile makes it stale.
+                    if version == guess && stored.dataset.updated_at <= now {
+                        apply(tx, stored, &built, &write.delete, version, now)?;
+                    } else if attempt < WRITE_ATTEMPTS {
+                        return Ok(Attempt::Stale(current));
+                    } else {
+                        // Still racing after every attempt: build under the lock, once.
+                        let now = Timestamp::now();
+                        let built =
+                            build_write(&dataset, write.upsert.iter().cloned(), version, now)?;
+                        apply(tx, stored, &built, &write.delete, version, now)?;
+                    }
+                    Ok(Attempt::Done(version))
+                })
+                .await?;
+            match outcome {
+                Attempt::Done(version) => return Ok(version),
+                Attempt::Stale(current) => latest = current,
+            }
+        }
+        Err(Error::internal("a dataset write ran out of attempts"))
     }
 
     async fn import_items(
@@ -577,23 +603,22 @@ impl DatasetStore for SqliteStore {
             return Err(already_imported(dataset));
         }
         check_import_len(items.len())?;
-        let now = Timestamp::now();
+        let (tenant, dataset) = (tenant.clone(), dataset.clone());
         let built = {
             let (id, items) = (dataset.clone(), items.to_vec());
             off_lock(move || {
                 check_import(&items)?;
-                build_revisions(&id, items, true, version, now)
+                build_import(&id, items, version, Timestamp::now())
             })
             .await?
         };
-        let (tenant, dataset) = (tenant.clone(), dataset.clone());
         self.write(move |tx| {
             let stored = require(tx, &tenant, &dataset)?;
             // Checked again under the lock: another import may have won meanwhile.
             if stored.dataset.latest_version.is_some() {
                 return Err(already_imported(&dataset));
             }
-            apply(tx, stored, &built, &[], version, now)?;
+            apply(tx, stored, &built, &[], version, Timestamp::now())?;
             Ok(version)
         })
         .await
@@ -645,15 +670,10 @@ impl DatasetStore for SqliteStore {
                 next_cursor: None,
             });
         };
-        let limit = page.effective_limit();
         let mut last = after.map(|id| id.as_str().to_owned()).unwrap_or_default();
-        let mut items = Vec::new();
-        let mut bytes = 0usize;
-        // Prepared once for the whole search, and handed to each batch's decode.
-        let mut search = filter.matcher();
-        // Raw records are read in batches under the lock; each batch is decoded and
-        // filtered off it, until a page and one more item match or the matches pass the
-        // byte budget (after two, so an oversized first item still gets a next cursor).
+        let mut search = ItemSearch::new(filter, page);
+        // Raw records are read in batches under the lock, and each batch is fed to the
+        // search off it, until the search has the page.
         loop {
             let (batch, more) = {
                 let (tenant, dataset, after) = (tenant.clone(), dataset.clone(), last.clone());
@@ -663,32 +683,15 @@ impl DatasetStore for SqliteStore {
             if let Some((id, _)) = batch.last() {
                 last.clone_from(id);
             }
-            let have = items.len();
-            let wanted = limit + 1 - have;
-            let (matched, used, total) = off_lock(move || {
-                let mut matched = Vec::new();
-                for (_, record) in batch {
-                    let item = revision_item(&record)?;
-                    if search.matches(&item) {
-                        bytes = bytes.saturating_add(record.len());
-                        matched.push((item, record.len()));
-                        let past = bytes > MAX_PAGE_BYTES && have + matched.len() >= 2;
-                        if matched.len() == wanted || past {
-                            break;
-                        }
-                    }
-                }
-                Ok((matched, search, bytes))
+            search = off_lock(move || {
+                search.feed(batch.into_iter().map(|(_, record)| record), revision_item)?;
+                Ok(search)
             })
             .await?;
-            (search, bytes) = (used, total);
-            items.extend(matched);
-            let past = bytes > MAX_PAGE_BYTES && items.len() >= 2;
-            if items.len() > limit || past || !more {
-                break;
+            if search.is_done() || !more {
+                return Ok(search.page(page, |item| item.id.to_string()));
             }
         }
-        Ok(sized_paged(page, items, |item| item.id.to_string()))
     }
 
     async fn item_history(
