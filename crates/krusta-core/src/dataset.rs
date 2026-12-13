@@ -1401,13 +1401,15 @@ impl ItemFilter {
 /// let decode = |text: &str| Ok(serde_json::from_str::<DatasetItem>(text).expect("valid"));
 /// search.feed(records, decode)?;
 /// assert!(search.is_done());
-/// let page = search.page(&page, |item| item.id.to_string());
+/// let page = search.page(|item| item.id.to_string());
 /// assert_eq!((page.items.len(), page.next_cursor.as_deref()), (1, Some("dsi_1")));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone)]
 pub struct ItemSearch {
     matcher: ItemMatcher,
+    /// The page it fills.
+    request: PageRequest,
     /// The page's limit plus one.
     wanted: usize,
     /// The matches so far, with the length of their stored records.
@@ -1421,6 +1423,7 @@ impl ItemSearch {
     pub fn new(filter: &ItemFilter, page: &PageRequest) -> Self {
         Self {
             matcher: filter.matcher(),
+            request: page.clone(),
             wanted: page.effective_limit().saturating_add(1),
             items: Vec::new(),
             bytes: 0,
@@ -1459,12 +1462,8 @@ impl ItemSearch {
 
     /// The page of the matches, and the cursor (by `cursor_of` the last item kept) when
     /// more follow.
-    pub fn page(
-        self,
-        page: &PageRequest,
-        cursor_of: impl FnOnce(&DatasetItem) -> String,
-    ) -> Page<DatasetItem> {
-        let (items, next_cursor) = page.split_overfetch_sized(self.items, cursor_of);
+    pub fn page(self, cursor_of: impl FnOnce(&DatasetItem) -> String) -> Page<DatasetItem> {
+        let (items, next_cursor) = self.request.split_overfetch_sized(self.items, cursor_of);
         Page { items, next_cursor }
     }
 }

@@ -312,14 +312,19 @@ async fn apply(
     let mut bytes = stored.bytes;
     let mut created = Vec::new();
     for entry in &built {
-        if entry.change == ItemChange::Updated {
-            let old = sizes
-                .get(entry.id.as_str())
-                .ok_or_else(|| Error::not_found("dataset item", &entry.id))?;
-            bytes = bytes.saturating_sub(*old);
-        } else {
-            items += 1;
-            created.push(entry.id.as_str());
+        match entry.change {
+            ItemChange::Updated => {
+                let old = sizes
+                    .get(entry.id.as_str())
+                    .ok_or_else(|| Error::not_found("dataset item", &entry.id))?;
+                bytes = bytes.saturating_sub(*old);
+            }
+            ItemChange::Created => {
+                items += 1;
+                created.push(entry.id.as_str());
+            }
+            // `ItemChange` may grow (it is `non_exhaustive`); builders make no others.
+            _ => return Err(Error::internal("a write builds only creations and updates")),
         }
         bytes = bytes.saturating_add(entry.size);
     }
@@ -686,7 +691,7 @@ impl DatasetStore for PostgresStore {
                 items: Vec::new(),
                 next_cursor: None,
             },
-            |search| search.page(page, |item| item.id.to_string()),
+            |search| search.page(|item| item.id.to_string()),
         ))
     }
 

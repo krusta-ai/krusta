@@ -571,6 +571,33 @@ async fn concurrent_writes_get_consecutive_versions(store: impl DatasetStore) {
         .await
         .unwrap();
     assert_eq!(listed.items.len(), 8);
+    // Each item was written as the version its write got, at that version's time, and
+    // versions are written in time order.
+    let items = store
+        .list_items(&t, &dataset.id, None, &ItemFilter::default(), &first(100))
+        .await
+        .unwrap();
+    for item in &items.items {
+        let info = listed
+            .items
+            .iter()
+            .find(|info| info.version == item.version)
+            .expect("the item's version exists");
+        assert_eq!(
+            item.created_at, info.created_at,
+            "item of version {}",
+            item.version
+        );
+        assert!(read.updated_at >= info.created_at);
+    }
+    let mut by_version: Vec<_> = listed.items.iter().collect();
+    by_version.sort_unstable_by_key(|info| info.version);
+    assert!(
+        by_version
+            .windows(2)
+            .all(|pair| pair[0].created_at <= pair[1].created_at),
+        "later versions are not written earlier"
+    );
 }
 
 async fn import_keeps_ids(store: impl DatasetStore) {
