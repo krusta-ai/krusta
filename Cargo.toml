@@ -59,7 +59,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 # Proc macros (krusta-macros only).
 proc-macro2 = "1"
 quote = "1"
-syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "proc-macro"] }
+syn = { version = "3", default-features = false, features = ["full", "parsing", "printing", "proc-macro"] }
 
 # Connector backends.
 hmac = "0.13"
