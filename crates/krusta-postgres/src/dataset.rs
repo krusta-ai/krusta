@@ -29,7 +29,7 @@ use krusta_core::{Error, ErrorCode, Result};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Json;
 
-use crate::{PostgresStore, blocking, db_error, get, pool_error};
+use crate::{PAGE_BYTES, PostgresStore, blocking, db_error, get, pool_error};
 
 /// Most items one `INSERT` writes.
 const CHUNK_ITEMS: usize = 1000;
@@ -774,17 +774,26 @@ impl DatasetStore for PostgresStore {
                 return Ok(Vec::new());
             }
             let after = after.map_or(Ok(0), |v| int(v.get()))?;
+            // The page and one more, cut where the records pass the byte budget.
             let rows = tx
                 .query(
-                    "SELECT record::text FROM krusta_dataset_revisions \
+                    "SELECT record FROM ( \
+                       SELECT record, version, octet_length(record) AS size, \
+                              SUM(octet_length(record)) OVER w AS upto, \
+                              ROW_NUMBER() OVER w AS n \
+                       FROM (SELECT record::text AS record, version \
+                             FROM krusta_dataset_revisions \
                              WHERE tenant_id = $1 AND dataset_id = $2 AND item_id = $3 \
-                               AND version > $4 ORDER BY version LIMIT $5",
+                               AND version > $4 ORDER BY version LIMIT $5) l \
+                       WINDOW w AS (ORDER BY version ROWS UNBOUNDED PRECEDING)) s \
+                     WHERE upto - size <= $6 OR n <= 2 ORDER BY version",
                     &[
                         &tenant.as_str(),
                         &dataset.as_str(),
                         &id.as_str(),
                         &after,
                         &page.limit_plus_one(),
+                        &PAGE_BYTES,
                     ],
                 )
                 .await
